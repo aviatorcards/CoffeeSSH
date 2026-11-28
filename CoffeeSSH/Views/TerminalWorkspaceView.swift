@@ -6,6 +6,7 @@ import UIKit
 
 /// Full-screen multi-session terminal workspace.
 struct TerminalWorkspaceView: View {
+    @Environment(\.isAppLocked) private var isAppLocked
     @Bindable var store: SSHStore
     @Bindable var sessionManager: SessionManager
 
@@ -16,6 +17,7 @@ struct TerminalWorkspaceView: View {
     @State private var showSessionOptions: Bool = false
     @State private var showSFTPBrowser: Bool = false
     @State private var copiedToastVisible: Bool = false
+    @State private var pendingMultilinePaste: String?
 
     // Pinch-to-zoom state
     @State private var zoomBaseFontSize: CGFloat?
@@ -69,7 +71,9 @@ struct TerminalWorkspaceView: View {
                     if !showComposeBar {
                         TerminalKeyCaptureView(
                             isFocused: $isKeyboardFocused,
+                            acceptsInput: !isAppLocked,
                             onText: { session.sendTextInput($0) },
+                            onPaste: { handlePaste($0, to: session) },
                             onBackspace: { session.sendBackspace() },
                             onReturn: { session.sendReturn() },
                             onSpecialKey: { session.sendSpecialKey($0) },
@@ -95,7 +99,7 @@ struct TerminalWorkspaceView: View {
 
                     // Toast when output copied
                     if copiedToastVisible {
-                        Label("Copied Output", systemImage: "checkmark.circle.fill")
+                        Label("Copied (Local, 60s)", systemImage: "checkmark.circle.fill")
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
@@ -167,7 +171,7 @@ struct TerminalWorkspaceView: View {
                     Button {
                         if let pasted = ClipboardHelper.paste(), !pasted.isEmpty {
                             HapticsHelper.lightImpact(enabled: store.settings.enableHaptics)
-                            session.sendTextInput(pasted)
+                            handlePaste(pasted, to: session)
                         }
                     } label: {
                         Image(systemName: "doc.on.clipboard")
@@ -207,7 +211,7 @@ struct TerminalWorkspaceView: View {
                         }
 
                         Button {
-                            ClipboardHelper.copy(session.emulator.plainTextTranscript())
+                            ClipboardHelper.copySensitive(session.emulator.plainTextTranscript())
                             withAnimation { copiedToastVisible = true }
                             Task {
                                 try? await Task.sleep(for: .seconds(1.5))
@@ -273,16 +277,35 @@ struct TerminalWorkspaceView: View {
                 PasswordPromptSheet(prompt: prompt)
                     .interactiveDismissDisabled()
             }
-            .sheet(item: Binding(
-                get: { session.pendingInteractivePrompt },
-                set: { newValue in
-                    if newValue == nil, let pending = session.pendingInteractivePrompt {
-                        pending.resolve(nil)
-                    }
+            .alert(
+                "Paste Multi-Line Text?",
+                isPresented: Binding(
+                    get: { pendingMultilinePaste != nil },
+                    set: { if !$0 { pendingMultilinePaste = nil } }
+                ),
+                presenting: pendingMultilinePaste
+            ) { text in
+                Button("Paste") {
+                    session.sendPastedText(text)
                 }
-            )) { prompt in
-                KeyboardInteractiveSheet(prompt: prompt)
-                    .interactiveDismissDisabled()
+                Button("Cancel", role: .cancel) {}
+            } message: { text in
+                Text(multilinePasteMessage(for: text, bracketedPasteActive: session.emulator.bracketedPasteMode))
+            }
+            .onAppear {
+                session.inputSuppressed = isAppLocked
+            }
+            .onChange(of: isAppLocked) { _, locked in
+                session.inputSuppressed = locked
+                if locked {
+                    isKeyboardFocused = false
+                    isComposeFocused = false
+                } else {
+                    isKeyboardFocused = true
+                }
+            }
+            .onChange(of: session.id) { _, _ in
+                session.inputSuppressed = isAppLocked
             }
         }
     }
@@ -402,6 +425,7 @@ struct TerminalWorkspaceView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    guard !isAppLocked else { return }
                     if showComposeBar {
                         isComposeFocused = true
                     } else {
@@ -487,6 +511,27 @@ struct TerminalWorkspaceView: View {
 
     // MARK: - Helpers
 
+    private func handlePaste(_ text: String, to session: TerminalSession) {
+        guard !text.isEmpty else { return }
+        if store.settings.confirmMultilinePaste && TerminalSession.containsMultilineOrControlExecution(text) {
+            pendingMultilinePaste = text
+        } else {
+            session.sendPastedText(text)
+        }
+    }
+
+    private func multilinePasteMessage(for text: String, bracketedPasteActive: Bool) -> String {
+        let lines = text.replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .split(separator: "\n", omittingEmptySubsequences: false)
+        let previewLines = lines.prefix(3).map { String($0.prefix(60)) }.joined(separator: "\n")
+        let suffix = lines.count > 3 ? "\n…" : ""
+        let modeNote = bracketedPasteActive
+            ? "Bracketed Paste Mode is active."
+            : "Line breaks may execute commands immediately."
+        return "\(lines.count) lines (\(text.count) chars). \(modeNote)\n\n\(previewLines)\(suffix)"
+    }
+
     private func sendComposedCommand(to session: TerminalSession) {
         let payload = composeText + "\r"
         composeText = ""
@@ -507,95 +552,6 @@ struct TerminalWorkspaceView: View {
         #if os(iOS) || os(visionOS)
         UIApplication.shared.isIdleTimerDisabled = active && store.settings.keepScreenAwake
         #endif
-    }
-}
-
-// MARK: - Host Key Verification Sheet (TOFU)
-
-private struct HostKeyVerificationSheet: View {
-    let prompt: PendingHostKeyPrompt
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 18) {
-                HStack(spacing: 12) {
-                    Image(systemName: prompt.isMismatch ? "exclamationmark.shield.fill" : "checkmark.shield")
-                        .font(.system(size: 36))
-                        .foregroundStyle(prompt.isMismatch ? .red : .teal)
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(prompt.isMismatch ? "Host Key Changed!" : "Verify Server Host Key")
-                            .font(.headline)
-                            .foregroundStyle(prompt.isMismatch ? .red : .primary)
-                        Text(prompt.challenge.hostIdentifier)
-                            .font(.subheadline.monospaced())
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                if prompt.isMismatch {
-                    Text("WARNING: This server's SSH host key does not match the previously trusted fingerprint. This could indicate a server reinstall or a man-in-the-middle attack.")
-                        .font(.callout)
-                        .padding(12)
-                        .background(Color.red.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                } else {
-                    Text("This is the first time connecting to this host. Confirm that the SHA-256 fingerprint matches your server before trusting it.")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 8) {
-                    LabeledContent("Algorithm", value: prompt.challenge.algorithm)
-                        .font(.subheadline)
-                    Text("SHA-256 Fingerprint")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    Text(prompt.challenge.fingerprintSHA256)
-                        .font(.system(.caption, design: .monospaced))
-                        .textSelection(.enabled)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.secondary.opacity(0.12))
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                    if let expected = prompt.mismatchExpectedFingerprint {
-                        Text("Previously Trusted Fingerprint")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.red)
-                        Text(expected)
-                            .font(.system(.caption, design: .monospaced))
-                            .padding(10)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .background(Color.red.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-                }
-
-                Spacer()
-
-                HStack(spacing: 12) {
-                    Button("Reject", role: .cancel) {
-                        prompt.resolve(false)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .buttonStyle(.bordered)
-
-                    Button(prompt.isMismatch ? "Trust New Key" : "Trust & Connect") {
-                        prompt.resolve(true)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .buttonStyle(.borderedProminent)
-                    .tint(prompt.isMismatch ? .red : .accentColor)
-                }
-            }
-            .padding()
-            .navigationTitle("SSH Security")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-        }
-        .presentationDetents([.medium, .large])
     }
 }
 
@@ -640,64 +596,6 @@ private struct PasswordPromptSheet: View {
                 }
             }
             .onAppear { isFocused = true }
-        }
-        .presentationDetents([.medium])
-    }
-}
-
-// MARK: - Keyboard-Interactive Auth Sheet (PAM / 2FA / OTP)
-
-private struct KeyboardInteractiveSheet: View {
-    let prompt: PendingInteractivePrompt
-    @State private var answers: [String] = []
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if !prompt.challenge.instruction.isEmpty {
-                    Section {
-                        Text(prompt.challenge.instruction)
-                            .font(.callout)
-                    }
-                }
-
-                Section("Server Prompts") {
-                    ForEach(Array(prompt.challenge.prompts.enumerated()), id: \.element.id) { index, item in
-                        let binding = Binding<String>(
-                            get: { index < answers.count ? answers[index] : "" },
-                            set: { newValue in
-                                while answers.count <= index { answers.append("") }
-                                answers[index] = newValue
-                            }
-                        )
-                        if item.echo {
-                            TextField(item.prompt, text: binding)
-                                .autocorrectionDisabled()
-                        } else {
-                            SecureField(item.prompt, text: binding)
-                        }
-                    }
-                }
-            }
-            .navigationTitle(prompt.challenge.title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        prompt.resolve(nil)
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Submit") {
-                        prompt.resolve(answers)
-                    }
-                }
-            }
-            .onAppear {
-                answers = Array(repeating: "", count: prompt.challenge.prompts.count)
-            }
         }
         .presentationDetents([.medium])
     }

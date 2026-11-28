@@ -79,6 +79,7 @@ final class TerminalEmulator {
     private(set) var cursorCol: Int = 0
     private(set) var cursorVisible: Bool = true
     private(set) var applicationCursorKeys: Bool = false
+    private(set) var bracketedPasteMode: Bool = false
     private(set) var windowTitle: String = ""
     private(set) var isUsingAlternateScreen: Bool = false
 
@@ -178,21 +179,40 @@ final class TerminalEmulator {
             } else {
                 let expectedLen = utf8SequenceLength(leadByte: byte)
                 if expectedLen == 0 {
-                    // Invalid continuation byte, skip
+                    // Unexpected continuation or invalid lead byte
+                    processCharacter("\u{FFFD}")
                     index += 1
-                } else if index + expectedLen > count {
-                    // Incomplete multi-byte sequence at end of chunk; wait for more bytes
-                    break
                 } else {
-                    let slice = pendingUTF8Bytes[index ..< (index + expectedLen)]
-                    if let decoded = String(bytes: slice, encoding: .utf8) {
-                        for ch in decoded {
-                            processCharacter(ch)
-                        }
-                    } else {
-                        processCharacter("\u{FFFD}")
+                    // Check available continuation bytes before waiting or decoding so a truncated
+                    // multi-byte sequence never swallows a following ASCII/escape byte.
+                    var validContCount = 1
+                    let limit = min(count, index + expectedLen)
+                    while index + validContCount < limit,
+                          (pendingUTF8Bytes[index + validContCount] & 0xC0) == 0x80 {
+                        validContCount += 1
                     }
-                    index += expectedLen
+
+                    if validContCount < expectedLen {
+                        if index + validContCount == count {
+                            // Still incomplete at chunk boundary; wait for more bytes.
+                            break
+                        }
+                        // Truncated sequence interrupted by a non-continuation byte; resync at that byte.
+                        processCharacter("\u{FFFD}")
+                        index += validContCount
+                    } else {
+                        let slice = pendingUTF8Bytes[index ..< (index + expectedLen)]
+                        if let decoded = String(bytes: slice, encoding: .utf8) {
+                            for ch in decoded {
+                                processCharacter(ch)
+                            }
+                            index += expectedLen
+                        } else {
+                            // Overlong encoding or invalid scalar range; emit replacement and resync.
+                            processCharacter("\u{FFFD}")
+                            index += 1
+                        }
+                    }
                 }
             }
         }
@@ -425,6 +445,8 @@ final class TerminalEmulator {
             case 0x63: // 'c' RIS Full Reset
                 clearAll()
                 currentAttributes = .default
+                applicationCursorKeys = false
+                bracketedPasteMode = false
                 parserState = .ground
             default:
                 parserState = .ground
@@ -571,6 +593,8 @@ final class TerminalEmulator {
                 } else {
                     exitAlternateScreen()
                 }
+            case 2004: // Bracketed Paste Mode (xterm)
+                bracketedPasteMode = enable
             default:
                 break
             }

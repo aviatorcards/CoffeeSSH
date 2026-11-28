@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if os(iOS) || os(visionOS)
 import UIKit
@@ -9,12 +10,39 @@ import AppKit
 // MARK: - Cross-Platform Clipboard & Haptics Helpers
 
 enum ClipboardHelper {
+    /// Standard clipboard copy for non-secret values such as OpenSSH public keys or fingerprints.
     static func copy(_ string: String) {
         #if os(iOS) || os(visionOS)
         UIPasteboard.general.string = string
         #elseif os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
+        #endif
+    }
+
+    /// Local-only, auto-expiring copy for sensitive terminal output so it does not sync over
+    /// Universal Clipboard / Handoff and clears automatically after `expirationSeconds`.
+    static func copySensitive(_ string: String, expirationSeconds: TimeInterval = 60) {
+        #if os(iOS) || os(visionOS)
+        let options: [UIPasteboard.OptionsKey: Any] = [
+            .localOnly: true,
+            .expirationDate: Date().addingTimeInterval(expirationSeconds)
+        ]
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: string]], options: options)
+        #elseif os(macOS)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+        // Mark transient & concealed per nspasteboard.org convention so clipboard managers skip it.
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        let expectedChangeCount = pasteboard.changeCount
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(expirationSeconds))
+            if NSPasteboard.general.changeCount == expectedChangeCount {
+                NSPasteboard.general.clearContents()
+            }
+        }
         #endif
     }
 
@@ -49,7 +77,9 @@ enum HapticsHelper {
 /// without autocorrect, smart quotes, or line-buffering lag.
 struct TerminalKeyCaptureView: UIViewRepresentable {
     @Binding var isFocused: Bool
+    var acceptsInput: Bool = true
     var onText: (String) -> Void
+    var onPaste: ((String) -> Void)? = nil
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onSpecialKey: (TerminalSpecialKey) -> Void
@@ -57,7 +87,9 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> TerminalKeyInputUIView {
         let view = TerminalKeyInputUIView()
+        view.acceptsInput = acceptsInput
         view.onText = onText
+        view.onPaste = onPaste
         view.onBackspace = onBackspace
         view.onReturn = onReturn
         view.onSpecialKey = onSpecialKey
@@ -73,17 +105,21 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: TerminalKeyInputUIView, context: Context) {
+        uiView.acceptsInput = acceptsInput
         uiView.onText = onText
+        uiView.onPaste = onPaste
         uiView.onBackspace = onBackspace
         uiView.onReturn = onReturn
         uiView.onSpecialKey = onSpecialKey
         uiView.onRawBytes = onRawBytes
 
-        if isFocused && !uiView.isFirstResponder {
+        let wantsFocus = acceptsInput && isFocused
+        if wantsFocus && !uiView.isFirstResponder {
             DispatchQueue.main.async {
+                guard uiView.acceptsInput else { return }
                 _ = uiView.becomeFirstResponder()
             }
-        } else if !isFocused && uiView.isFirstResponder {
+        } else if !wantsFocus && uiView.isFirstResponder {
             DispatchQueue.main.async {
                 _ = uiView.resignFirstResponder()
             }
@@ -92,7 +128,9 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
 }
 
 final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
+    var acceptsInput: Bool = true
     var onText: ((String) -> Void)?
+    var onPaste: ((String) -> Void)?
     var onBackspace: (() -> Void)?
     var onReturn: (() -> Void)?
     var onSpecialKey: ((TerminalSpecialKey) -> Void)?
@@ -110,7 +148,7 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
     var keyboardAppearance: UIKeyboardAppearance = .dark
     var returnKeyType: UIReturnKeyType = .default
 
-    override var canBecomeFirstResponder: Bool { true }
+    override var canBecomeFirstResponder: Bool { acceptsInput }
 
     var hasText: Bool { true }
 
@@ -127,19 +165,42 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
     }
 
     func insertText(_ text: String) {
+        guard acceptsInput else { return }
         if text == "\n" || text == "\r" {
             onReturn?()
+        } else if let onPaste, TerminalSession.containsMultilineOrControlExecution(text) {
+            // Some iOS paste paths deliver the clipboard through insertText instead of paste(_:).
+            onPaste(text)
         } else {
             onText?(text)
         }
     }
 
     func deleteBackward() {
+        guard acceptsInput else { return }
         onBackspace?()
+    }
+
+    override func paste(_ sender: Any?) {
+        guard acceptsInput else { return }
+        guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
+        if let onPaste {
+            onPaste(text)
+        } else {
+            onText?(text)
+        }
+    }
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        if action == #selector(paste(_:)) {
+            return acceptsInput && UIPasteboard.general.hasStrings
+        }
+        return super.canPerformAction(action, withSender: sender)
     }
 
     // Hardware keyboard support (iPad Magic Keyboard / Bluetooth keyboards)
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        guard acceptsInput else { return }
         var handled = false
         for press in presses {
             guard let key = press.key else { continue }
@@ -190,7 +251,9 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
 /// macOS `NSViewRepresentable` direct keystroke capture so the app also works seamlessly when run on Mac.
 struct TerminalKeyCaptureView: NSViewRepresentable {
     @Binding var isFocused: Bool
+    var acceptsInput: Bool = true
     var onText: (String) -> Void
+    var onPaste: ((String) -> Void)? = nil
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onSpecialKey: (TerminalSpecialKey) -> Void
@@ -198,7 +261,9 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
 
     func makeNSView(context: Context) -> TerminalKeyInputNSView {
         let view = TerminalKeyInputNSView()
+        view.acceptsInput = acceptsInput
         view.onText = onText
+        view.onPaste = onPaste
         view.onBackspace = onBackspace
         view.onReturn = onReturn
         view.onSpecialKey = onSpecialKey
@@ -207,35 +272,50 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: TerminalKeyInputNSView, context: Context) {
+        nsView.acceptsInput = acceptsInput
         nsView.onText = onText
+        nsView.onPaste = onPaste
         nsView.onBackspace = onBackspace
         nsView.onReturn = onReturn
         nsView.onSpecialKey = onSpecialKey
         nsView.onRawBytes = onRawBytes
 
-        if isFocused, let window = nsView.window, window.firstResponder !== nsView {
+        guard let window = nsView.window else { return }
+        if acceptsInput && isFocused && window.firstResponder !== nsView {
             DispatchQueue.main.async {
+                guard nsView.acceptsInput else { return }
                 window.makeFirstResponder(nsView)
+            }
+        } else if !acceptsInput && window.firstResponder === nsView {
+            DispatchQueue.main.async {
+                window.makeFirstResponder(nil)
             }
         }
     }
 }
 
 final class TerminalKeyInputNSView: NSView {
+    var acceptsInput: Bool = true
     var onText: ((String) -> Void)?
+    var onPaste: ((String) -> Void)?
     var onBackspace: (() -> Void)?
     var onReturn: (() -> Void)?
     var onSpecialKey: ((TerminalSpecialKey) -> Void)?
     var onRawBytes: ((Data) -> Void)?
 
-    override var acceptsFirstResponder: Bool { true }
+    override var acceptsFirstResponder: Bool { acceptsInput }
 
     override func keyDown(with event: NSEvent) {
-        // Cmd+V paste support
+        guard acceptsInput else { return }
+        // Cmd+V paste support (routed through safe paste / bracketed paste handler when supplied)
         if event.modifierFlags.contains(.command),
            event.charactersIgnoringModifiers?.lowercased() == "v" {
             if let pasted = ClipboardHelper.paste(), !pasted.isEmpty {
-                onText?(pasted)
+                if let onPaste {
+                    onPaste(pasted)
+                } else {
+                    onText?(pasted)
+                }
             }
             return
         }

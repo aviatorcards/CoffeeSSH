@@ -312,7 +312,7 @@ actor SFTPClient: SFTPBackend {
                 let longname = try reader.readString()
                 let attrs = try parseAttrs(&reader)
 
-                if filename == "." || filename == ".." {
+                if filename == "." || filename == ".." || filename.contains("/") || filename.contains("\0") {
                     continue
                 }
 
@@ -404,6 +404,9 @@ actor SFTPClient: SFTPBackend {
 
             let chunk = try reader.readStringData()
             if chunk.isEmpty { break }
+            guard result.count + chunk.count <= Self.maxInMemoryFileSize else {
+                throw SFTPError.serverStatus(code: 4, message: "File exceeds maximum in-memory transfer limit (256 MB).")
+            }
             result.append(chunk)
             offset += UInt64(chunk.count)
             await onProgress(Int64(clamping: offset), totalSigned)
@@ -562,6 +565,9 @@ actor SFTPClient: SFTPBackend {
         _ = try? await sendRequest(id: reqID, payload: writer.data)
     }
 
+    private static let maxSFTPPacketLength: UInt32 = 4 * 1024 * 1024
+    private static let maxInMemoryFileSize: Int = 256 * 1024 * 1024
+
     private func ingestChannelData(_ data: Data) {
         incomingBuffer.append(data)
 
@@ -569,6 +575,16 @@ actor SFTPClient: SFTPBackend {
             let lengthBytes = Data(incomingBuffer.prefix(4))
             var lenReader = SSHBufferReader(lengthBytes)
             guard let packetLen = try? lenReader.readUInt32() else { break }
+            guard packetLen >= 1, packetLen <= Self.maxSFTPPacketLength else {
+                incomingBuffer.removeAll()
+                isClosed = true
+                failAllPending(SFTPError.unexpectedPacket(0))
+                if let id = channelID {
+                    channelID = nil
+                    Task { await self.sshClient.closeChannel(id) }
+                }
+                return
+            }
             let totalNeeded = 4 + Int(packetLen)
             guard incomingBuffer.count >= totalNeeded else { break }
 

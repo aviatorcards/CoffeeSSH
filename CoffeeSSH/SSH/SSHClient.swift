@@ -1,7 +1,10 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Network
-import Security
+import NIOCore
+import NIOSSH
+import NIOTransportServices
 
 // MARK: - SSH Client Supporting Types
 
@@ -12,31 +15,44 @@ nonisolated struct SSHHostKeyChallenge: Sendable {
     let rawPublicKeyBase64: String
 }
 
-nonisolated struct SSHInteractivePrompt: Sendable, Identifiable {
-    let id = UUID()
-    let prompt: String
-    let echo: Bool
-}
-
-nonisolated struct SSHInteractiveChallenge: Sendable {
-    let title: String
-    let instruction: String
-    let prompts: [SSHInteractivePrompt]
+nonisolated enum SSHHostKeyVerdict: Equatable, Sendable {
+    case accept
+    case reject
+    case unavailable(String)
 }
 
 nonisolated struct SSHAuthConfiguration: Sendable {
     let username: String
     let password: String?
     let ed25519PrivateKeyRaw: Data?
+    let secureEnclaveP256KeyRepresentation: Data?
+    /// When true, the Secure Enclave key's access control includes `.userPresence`.
+    /// Authentication is evaluated on the main actor before the key is handed to NIO.
+    let secureEnclaveRequiresUserPresence: Bool
     let preferredMethod: SSHAuthMethod
+
+    init(
+        username: String,
+        password: String?,
+        ed25519PrivateKeyRaw: Data?,
+        secureEnclaveP256KeyRepresentation: Data? = nil,
+        secureEnclaveRequiresUserPresence: Bool = false,
+        preferredMethod: SSHAuthMethod
+    ) {
+        self.username = username
+        self.password = password
+        self.ed25519PrivateKeyRaw = ed25519PrivateKeyRaw
+        self.secureEnclaveP256KeyRepresentation = secureEnclaveP256KeyRepresentation
+        self.secureEnclaveRequiresUserPresence = secureEnclaveRequiresUserPresence
+        self.preferredMethod = preferredMethod
+    }
 }
 
 nonisolated struct SSHClientCallbacks: Sendable {
     let onStatus: @Sendable (String) async -> Void
     let onOutput: @Sendable (Data) async -> Void
-    let onVerifyHostKey: @Sendable (SSHHostKeyChallenge) async -> Bool
+    let onVerifyHostKey: @Sendable (SSHHostKeyChallenge) async -> SSHHostKeyVerdict
     let onRequestPassword: @Sendable (_ username: String, _ host: String) async -> String?
-    let onKeyboardInteractive: @Sendable (SSHInteractiveChallenge) async -> [String]?
     let onDisconnect: @Sendable (String?) async -> Void
 }
 
@@ -46,6 +62,7 @@ nonisolated enum SSHClientError: LocalizedError {
     case protocolError(String)
     case algorithmNegotiationFailed(String)
     case hostKeyRejected
+    case knownHostsUnavailable(String)
     case authenticationFailed(String)
     case channelOpenFailed(String)
     case disconnected(String)
@@ -62,6 +79,8 @@ nonisolated enum SSHClientError: LocalizedError {
             return "No compatible SSH algorithm found: \(msg)"
         case .hostKeyRejected:
             return "Host key verification rejected."
+        case .knownHostsUnavailable(let msg):
+            return "Known hosts could not be read (\(msg)). Refusing to connect so a saved host key is not replaced."
         case .authenticationFailed(let msg):
             return "Authentication failed: \(msg)"
         case .channelOpenFailed(let msg):
@@ -72,77 +91,32 @@ nonisolated enum SSHClientError: LocalizedError {
     }
 }
 
-// MARK: - Pure-Swift SSH-2 Client Actor
+// MARK: - Apple SwiftNIO SSH Client Actor
 
-/// Pure-Swift SSH-2 client built on Apple's `Network` (`NWConnection`) and `CryptoKit`.
-/// Supports `curve25519-sha256` key exchange, `aes256-gcm@openssh.com` / `aes128-gcm@openssh.com` AEAD encryption,
-/// Ed25519 / ECDSA-P256 / RSA-SHA2 host key verification, Ed25519 public key auth, password auth,
-/// keyboard-interactive auth, PTY allocation (`xterm-256color`), and dynamic window resize (`SIGWINCH`).
+/// SSH-2 client powered by Apple's `swift-nio-ssh`, `swift-nio-transport-services` (`Network.framework`),
+/// and `CryptoKit`. Handles key exchange (`curve25519-sha256`, `ecdh-sha2-nistp256/384/521`),
+/// AEAD transport encryption (`aes256-gcm@openssh.com`, `aes128-gcm@openssh.com`), rekeying,
+/// Ed25519 / ECDSA host key verification, Ed25519 / Secure Enclave P-256 / password auth,
+/// interactive PTY shells, and multiplexed subsystem channels (SFTP).
 actor SSHClient {
-    private static let clientVersionString = "SSH-2.0-CoffeeSSH_1.0"
-    private static let supportedKexAlgorithms = [
-        "curve25519-sha256",
-        "curve25519-sha256@libssh.org"
-    ]
-    private static let supportedHostKeyAlgorithms = [
-        "ssh-ed25519",
-        "ecdsa-sha2-nistp256",
-        "rsa-sha2-256",
-        "rsa-sha2-512"
-    ]
-    private static let supportedCiphers = [
-        SSHAeadCipher.aes256GCM.rawValue,
-        SSHAeadCipher.aes128GCM.rawValue
-    ]
-    private static let supportedMACs = [
-        "hmac-sha2-256",
-        "hmac-sha2-512"
-    ]
-
     private let host: String
     private let port: Int
     private let hostKeyIdentifier: String
     private let terminalType: String
     private let callbacks: SSHClientCallbacks
 
-    private var connection: NWConnection?
-    private let networkQueue = DispatchQueue(label: "com.coffeessh.ssh.network")
-
-    // Buffered TCP read state
-    private var readBuffer = Data()
-
-    // Transport crypto state
-    private var sendCipher: SSHAesGcmState?
-    private var receiveCipher: SSHAesGcmState?
-    private var sessionID: Data?
-
-    // Channel state (channel 0 = primary interactive shell; 1+ = multiplexed subsystem channels such as SFTP)
-    private struct ChannelState {
-        let localID: UInt32
-        var remoteID: UInt32
-        var localWindowRemaining: UInt32
-        let initialLocalWindow: UInt32
-        var remoteWindowSize: UInt32
-        var remoteMaxPacketSize: UInt32
-        let onData: @Sendable (Data) async -> Void
-        let onClose: @Sendable () async -> Void
-    }
+    private var parentChannel: (any Channel)?
 
     private let primaryShellChannelID: UInt32 = 0
-    private let initialLocalWindow: UInt32 = 2_097_152
-    private var channels: [UInt32: ChannelState] = [:]
     private var nextLocalChannelID: UInt32 = 1
+    private var channels: [UInt32: any Channel] = [:]
+    private var consumerTasks: [UInt32: Task<Void, Never>] = [:]
 
-    private var pendingChannelOpens: [UInt32: CheckedContinuation<(remoteID: UInt32, window: UInt32, maxPacket: UInt32), Error>] = [:]
-    private var pendingChannelRequests: [UInt32: CheckedContinuation<Void, Error>] = [:]
-    private var pendingWindowWaiters: [UInt32: [CheckedContinuation<Void, Never>]] = [:]
-
-    private var receiveLoopTask: Task<Void, Never>?
-    private var keepAliveTask: Task<Void, Never>?
     private var isClosed = false
+    private var hasNotifiedDisconnect = false
 
     var isAlive: Bool {
-        !isClosed && connection != nil
+        !isClosed && parentChannel?.isActive == true
     }
 
     init(
@@ -161,74 +135,190 @@ actor SSHClient {
 
     // MARK: - Public Lifecycle
 
-    /// Connects, performs key exchange + authentication, and starts the transport receive loop
-    /// WITHOUT opening an interactive shell (used for standalone SFTP browsing).
+    /// Connects, performs key exchange + host verification + authentication WITHOUT opening an interactive shell
+    /// (used for standalone SFTP browsing).
     func connectTransportOnly(
         auth: SSHAuthConfiguration,
         keepAliveSeconds: Int = 30
     ) async throws {
-        try await establishAuthenticatedTransport(auth: auth)
+        try await establishAuthenticatedTransport(auth: auth, keepAliveSeconds: keepAliveSeconds)
         await callbacks.onStatus("Connected")
-        startReceiveLoop()
-        if keepAliveSeconds > 0 {
-            startKeepAliveLoop(intervalSeconds: keepAliveSeconds)
-        }
     }
 
+    /// Connects, authenticates, allocates a PTY, and starts an interactive login shell.
     func connect(
         auth: SSHAuthConfiguration,
         initialCols: Int,
         initialRows: Int,
         keepAliveSeconds: Int = 30
     ) async throws {
-        try await establishAuthenticatedTransport(auth: auth)
+        try await establishAuthenticatedTransport(auth: auth, keepAliveSeconds: keepAliveSeconds)
+        if isClosed {
+            throw SSHClientError.disconnected("Cancelled")
+        }
 
-        // 5. Open Interactive Session Channel + PTY + Shell
         await callbacks.onStatus("Opening interactive shell (\(terminalType))...")
         try await openInteractiveShell(cols: initialCols, rows: initialRows)
 
         await callbacks.onStatus("Connected")
-
-        // 6. Start Background Receive Loop & Keepalive
-        startReceiveLoop()
-        if keepAliveSeconds > 0 {
-            startKeepAliveLoop(intervalSeconds: keepAliveSeconds)
-        }
     }
 
-    private func establishAuthenticatedTransport(auth: SSHAuthConfiguration) async throws {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(clamping: port)), port >= 1, port <= 65535 else {
+    private func establishAuthenticatedTransport(
+        auth: SSHAuthConfiguration,
+        keepAliveSeconds: Int
+    ) async throws {
+        guard port >= 1, port <= 65535 else {
             throw SSHClientError.invalidPort
+        }
+        if isClosed {
+            throw SSHClientError.disconnected("Cancelled")
         }
 
         await callbacks.onStatus("Connecting to \(host):\(port)...")
 
+        let privateKey = try await Self.buildPrivateKey(from: auth)
+        if isClosed {
+            throw SSHClientError.disconnected("Cancelled")
+        }
+        let hostKeyDelegate = HostKeyValidationDelegate(
+            hostKeyIdentifier: hostKeyIdentifier,
+            callbacks: callbacks
+        )
+        let userAuthDelegate = ClientUserAuthDelegate(
+            host: host,
+            auth: auth,
+            privateKey: privateKey,
+            callbacks: callbacks
+        )
+
+        let group = NIOTSEventLoopGroup.singleton
+        let authPromise = group.next().makePromise(of: Void.self)
+
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = 15
-        tcpOptions.enableKeepalive = true
-        tcpOptions.keepaliveIdle = 30
-        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        if keepAliveSeconds > 0 {
+            tcpOptions.enableKeepalive = true
+            tcpOptions.keepaliveIdle = keepAliveSeconds
+        }
 
-        let conn = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: parameters)
-        self.connection = conn
+        let capturedCallbacks = self.callbacks
+        let onTransportClosed: @Sendable (String?) -> Void = { [weak self] reason in
+            Task { await self?.handleTransportClosed(reason: reason) }
+        }
 
-        try await waitForReady(conn)
-        await callbacks.onStatus("Exchanging SSH protocol versions...")
+        let bootstrap = NIOTSConnectionBootstrap(group: group)
+            .connectTimeout(.seconds(15))
+            .tcpOptions(tcpOptions)
+            .channelInitializer { channel in
+                channel.eventLoop.makeCompletedFuture {
+                    let sshConfig = SSHClientConfiguration(
+                        userAuthDelegate: userAuthDelegate,
+                        serverAuthDelegate: hostKeyDelegate
+                    )
+                    let handler = NIOSSHHandler(
+                        role: .client(sshConfig),
+                        allocator: channel.allocator,
+                        inboundChildChannelInitializer: nil
+                    )
+                    let lifecycleHandler = TransportLifecycleHandler(
+                        authPromise: authPromise,
+                        userAuthDelegate: userAuthDelegate,
+                        callbacks: capturedCallbacks,
+                        onTransportClosed: onTransportClosed
+                    )
 
-        // 1. Version Exchange
-        try await sendRaw(Data("\(Self.clientVersionString)\r\n".utf8))
-        let serverVersion = try await readServerVersionString()
+                    try channel.pipeline.syncOperations.addHandler(handler)
+                    try channel.pipeline.syncOperations.addHandler(lifecycleHandler)
+                }
+            }
 
-        // 2. Key Exchange & Host Key Verification
-        await callbacks.onStatus("Negotiating encryption (Curve25519 + AES-GCM)...")
-        try await performKeyExchange(serverVersion: serverVersion)
+        let channel: any Channel
+        do {
+            channel = try await bootstrap.connect(host: host, port: port).get()
+        } catch {
+            authPromise.fail(error)
+            if isClosed {
+                throw SSHClientError.disconnected("Cancelled")
+            }
+            throw Self.mapError(error, authDelegate: userAuthDelegate)
+        }
 
-        // 3. Request ssh-userauth Service
-        await callbacks.onStatus("Authenticating as \(auth.username)...")
-        try await requestUserAuthService()
+        // Publish the channel before the closed check so a disconnect that ran
+        // while `connect` was in flight cannot leave this channel ownerless.
+        self.parentChannel = channel
+        if isClosed {
+            await abandonOpenChannel(channel)
+            throw SSHClientError.disconnected("Cancelled")
+        }
 
-        // 4. User Authentication
-        try await authenticate(auth: auth)
+        await callbacks.onStatus("Negotiating SSH encryption & authenticating as \(auth.username)...")
+
+        do {
+            try await authPromise.futureResult.get()
+        } catch {
+            let cancelled = isClosed
+            isClosed = true
+            hasNotifiedDisconnect = true
+            try? await channel.close().get()
+            self.parentChannel = nil
+            if cancelled {
+                throw SSHClientError.disconnected("Cancelled")
+            }
+            throw Self.mapError(error, authDelegate: userAuthDelegate)
+        }
+
+        if isClosed {
+            await abandonOpenChannel(channel)
+            throw SSHClientError.disconnected("Cancelled")
+        }
+    }
+
+    /// Closes a channel acquired after `disconnect()` already ran (when `parentChannel` was still nil).
+    private func abandonOpenChannel(_ channel: any Channel) async {
+        if let parent = parentChannel, parent === channel {
+            parentChannel = nil
+        }
+        try? await channel.close().get()
+    }
+
+    // MARK: - Interactive Shell & Multiplexed Subsystem Channels
+
+    private func openInteractiveShell(cols: Int, rows: Int) async throws {
+        let outputCallback = callbacks.onOutput
+        let (childChannel, sessionHandler, consumerTask) = try await openSessionChildChannel(
+            forwardStdErr: true,
+            onData: outputCallback,
+            onClose: { [weak self] in
+                await self?.handlePrimaryShellClosed()
+            }
+        )
+
+        channels[primaryShellChannelID] = childChannel
+        consumerTasks[primaryShellChannelID] = consumerTask
+
+        let ptyRequest = SSHChannelRequestEvent.PseudoTerminalRequest(
+            wantReply: true,
+            term: terminalType,
+            terminalCharacterWidth: max(20, cols),
+            terminalRowHeight: max(5, rows),
+            terminalPixelWidth: 0,
+            terminalPixelHeight: 0,
+            terminalModes: SSHTerminalModes([:])
+        )
+        try await sendChannelRequest(
+            ptyRequest,
+            on: childChannel,
+            handler: sessionHandler,
+            failureMessage: "Server rejected pty-req request."
+        )
+
+        let shellRequest = SSHChannelRequestEvent.ShellRequest(wantReply: true)
+        try await sendChannelRequest(
+            shellRequest,
+            on: childChannel,
+            handler: sessionHandler,
+            failureMessage: "Server rejected shell request."
+        )
     }
 
     /// Opens a multiplexed SSH subsystem channel (e.g. `"sftp"`) on the active authenticated transport.
@@ -247,59 +337,33 @@ actor SSHClient {
             nextLocalChannelID = 1
         }
 
-        // 1. CHANNEL_OPEN "session"
-        let openInfo: (remoteID: UInt32, window: UInt32, maxPacket: UInt32) = try await withCheckedThrowingContinuation { continuation in
-            pendingChannelOpens[localID] = continuation
-            Task {
-                var writer = SSHBufferWriter()
-                writer.writeByte(SSHMessageType.channelOpen.rawValue)
-                writer.writeString("session")
-                writer.writeUInt32(localID)
-                writer.writeUInt32(initialLocalWindow)
-                writer.writeUInt32(32_768)
-                do {
-                    try await self.sendPacket(writer.data)
-                } catch {
-                    if let pending = self.pendingChannelOpens.removeValue(forKey: localID) {
-                        pending.resume(throwing: error)
-                    }
-                }
-            }
-        }
-
-        channels[localID] = ChannelState(
-            localID: localID,
-            remoteID: openInfo.remoteID,
-            localWindowRemaining: initialLocalWindow,
-            initialLocalWindow: initialLocalWindow,
-            remoteWindowSize: openInfo.window,
-            remoteMaxPacketSize: openInfo.maxPacket,
+        let (childChannel, sessionHandler, consumerTask) = try await openSessionChildChannel(
+            forwardStdErr: false,
             onData: onData,
-            onClose: onClose
+            onClose: { [weak self] in
+                await self?.removeTrackedChannel(localID)
+                await onClose()
+            }
         )
 
-        // 2. CHANNEL_REQUEST "subsystem"
+        channels[localID] = childChannel
+        consumerTasks[localID] = consumerTask
+
         do {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                pendingChannelRequests[localID] = continuation
-                Task {
-                    var req = SSHBufferWriter()
-                    req.writeByte(SSHMessageType.channelRequest.rawValue)
-                    req.writeUInt32(openInfo.remoteID)
-                    req.writeString("subsystem")
-                    req.writeBool(true)
-                    req.writeString(subsystem)
-                    do {
-                        try await self.sendPacket(req.data)
-                    } catch {
-                        if let pending = self.pendingChannelRequests.removeValue(forKey: localID) {
-                            pending.resume(throwing: error)
-                        }
-                    }
-                }
-            }
+            let subsystemRequest = SSHChannelRequestEvent.SubsystemRequest(
+                subsystem: subsystem,
+                wantReply: true
+            )
+            try await sendChannelRequest(
+                subsystemRequest,
+                on: childChannel,
+                handler: sessionHandler,
+                failureMessage: "Server rejected '\(subsystem)' subsystem request (is SFTP enabled on the server?)."
+            )
         } catch {
             channels.removeValue(forKey: localID)
+            consumerTasks.removeValue(forKey: localID)?.cancel()
+            childChannel.close(promise: nil)
             throw error
         }
 
@@ -311,56 +375,23 @@ actor SSHClient {
             throw SSHClientError.disconnected("SSH transport is closed.")
         }
         guard !data.isEmpty else { return }
-
-        var offset = 0
-        while offset < data.count {
-            guard var channel = channels[localID] else {
-                throw SSHClientError.disconnected("SSH channel closed.")
-            }
-
-            // Respect remote flow-control window for large SFTP transfers
-            while channel.remoteWindowSize == 0 {
-                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-                    pendingWindowWaiters[localID, default: []].append(continuation)
-                }
-                guard let refreshed = channels[localID], !isClosed else {
-                    throw SSHClientError.disconnected("SSH channel closed during transfer.")
-                }
-                channel = refreshed
-            }
-
-            let maxChunk = max(1024, Int(min(channel.remoteMaxPacketSize, 32_768)))
-            let allowed = min(maxChunk, Int(channel.remoteWindowSize))
-            let end = min(data.count, offset + max(1, allowed))
-            let chunk = Data(data[data.startIndex + offset ..< data.startIndex + end])
-
-            var writer = SSHBufferWriter()
-            writer.writeByte(SSHMessageType.channelData.rawValue)
-            writer.writeUInt32(channel.remoteID)
-            writer.writeString(chunk)
-            try await sendPacket(writer.data)
-
-            if var updated = channels[localID] {
-                if updated.remoteWindowSize >= UInt32(chunk.count) {
-                    updated.remoteWindowSize -= UInt32(chunk.count)
-                } else {
-                    updated.remoteWindowSize = 0
-                }
-                channels[localID] = updated
-            }
-            offset = end
+        guard let channel = channels[localID], channel.isActive else {
+            throw SSHClientError.disconnected("SSH channel closed.")
         }
+
+        let eventLoop = channel.eventLoop
+        try await eventLoop.flatSubmit {
+            var buffer = channel.allocator.buffer(capacity: data.count)
+            buffer.writeBytes(data)
+            let payload = SSHChannelData(type: .channel, data: .byteBuffer(buffer))
+            return channel.writeAndFlush(payload)
+        }.get()
     }
 
     func closeChannel(_ localID: UInt32) async {
         guard let channel = channels.removeValue(forKey: localID) else { return }
-        if let waiters = pendingWindowWaiters.removeValue(forKey: localID) {
-            for w in waiters { w.resume() }
-        }
-        var writer = SSHBufferWriter()
-        writer.writeByte(SSHMessageType.channelClose.rawValue)
-        writer.writeUInt32(channel.remoteID)
-        try? await sendPacket(writer.data)
+        try? await channel.close().get()
+        consumerTasks.removeValue(forKey: localID)?.cancel()
     }
 
     func sendData(_ data: Data) async {
@@ -368,956 +399,605 @@ actor SSHClient {
         do {
             try await sendChannelData(data, on: primaryShellChannelID)
         } catch {
-            await handleFatalError(error.localizedDescription)
+            await handleTransportClosed(reason: error.localizedDescription)
         }
     }
 
     func resizeTerminal(cols: Int, rows: Int) async {
-        guard !isClosed, let shellChannel = channels[primaryShellChannelID] else { return }
-        var writer = SSHBufferWriter()
-        writer.writeByte(SSHMessageType.channelRequest.rawValue)
-        writer.writeUInt32(shellChannel.remoteID)
-        writer.writeString("window-change")
-        writer.writeBool(false)
-        writer.writeUInt32(UInt32(max(20, cols)))
-        writer.writeUInt32(UInt32(max(5, rows)))
-        writer.writeUInt32(0)
-        writer.writeUInt32(0)
-        try? await sendPacket(writer.data)
+        guard !isClosed, let shellChannel = channels[primaryShellChannelID], shellChannel.isActive else {
+            return
+        }
+        let resizeEvent = SSHChannelRequestEvent.WindowChangeRequest(
+            terminalCharacterWidth: max(20, cols),
+            terminalRowHeight: max(5, rows),
+            terminalPixelWidth: 0,
+            terminalPixelHeight: 0
+        )
+        shellChannel.eventLoop.execute {
+            shellChannel.triggerUserOutboundEvent(resizeEvent, promise: nil)
+        }
     }
 
     func disconnect(reason: String? = nil) async {
         guard !isClosed else { return }
         isClosed = true
 
-        keepAliveTask?.cancel()
-        keepAliveTask = nil
-        receiveLoopTask?.cancel()
-        receiveLoopTask = nil
-
-        // Best-effort graceful disconnect packet
-        var writer = SSHBufferWriter()
-        writer.writeByte(SSHMessageType.disconnect.rawValue)
-        writer.writeUInt32(11) // SSH_DISCONNECT_BY_APPLICATION
-        writer.writeString(reason ?? "User disconnected")
-        writer.writeString("")
-        try? await sendPacket(writer.data)
-
-        let err = SSHClientError.disconnected(reason ?? "Disconnected")
-        for (_, cont) in pendingChannelOpens { cont.resume(throwing: err) }
-        pendingChannelOpens.removeAll()
-        for (_, cont) in pendingChannelRequests { cont.resume(throwing: err) }
-        pendingChannelRequests.removeAll()
-        for (_, waiters) in pendingWindowWaiters {
-            for w in waiters { w.resume() }
-        }
-        pendingWindowWaiters.removeAll()
         let openChannels = Array(channels.values)
         channels.removeAll()
         for ch in openChannels {
-            await ch.onClose()
+            ch.close(promise: nil)
         }
 
-        connection?.cancel()
-        connection = nil
+        for task in consumerTasks.values {
+            task.cancel()
+        }
+        consumerTasks.removeAll()
+
+        if let parent = parentChannel {
+            parentChannel = nil
+            try? await parent.close().get()
+        }
+
+        await notifyDisconnectOnce(reason: reason)
+    }
+
+    // MARK: - Internal Helpers
+
+    private func openSessionChildChannel(
+        forwardStdErr: Bool,
+        onData: @escaping @Sendable (Data) async -> Void,
+        onClose: @escaping @Sendable () async -> Void
+    ) async throws -> (any Channel, SessionChannelHandler, Task<Void, Never>) {
+        guard !isClosed, let parentChannel else {
+            throw SSHClientError.disconnected("SSH transport is not connected.")
+        }
+
+        // Strict FIFO AsyncStream guarantees ordered delivery from NIO EventLoop into async consumers (Shell / SFTP)
+        let (dataStream, continuation) = AsyncStream.makeStream(of: Data.self)
+        let consumerTask = Task {
+            for await chunk in dataStream {
+                await onData(chunk)
+            }
+            await onClose()
+        }
+
+        let sessionHandler = SessionChannelHandler(
+            forwardStdErr: forwardStdErr,
+            continuation: continuation
+        )
+
+        let promise = parentChannel.eventLoop.makePromise(of: (any Channel).self)
+        parentChannel.eventLoop.execute {
+            do {
+                let handler = try parentChannel.pipeline.syncOperations.handler(type: NIOSSHHandler.self)
+                handler.createChannel(promise, channelType: .session) { childChannel, channelType in
+                    guard channelType == .session else {
+                        return childChannel.eventLoop.makeFailedFuture(
+                            SSHClientError.channelOpenFailed("Unexpected SSH channel type.")
+                        )
+                    }
+                    return childChannel.setOption(ChannelOptions.allowRemoteHalfClosure, value: true).flatMap {
+                        childChannel.eventLoop.makeCompletedFuture {
+                            try childChannel.pipeline.syncOperations.addHandler(sessionHandler)
+                        }
+                    }
+                }
+            } catch {
+                promise.fail(error)
+            }
+        }
+
+        do {
+            let childChannel = try await promise.futureResult.get()
+            return (childChannel, sessionHandler, consumerTask)
+        } catch {
+            continuation.finish()
+            consumerTask.cancel()
+            throw SSHClientError.channelOpenFailed(error.localizedDescription)
+        }
+    }
+
+    private func sendChannelRequest<Event: Sendable>(
+        _ event: Event,
+        on channel: any Channel,
+        handler: SessionChannelHandler,
+        failureMessage: String
+    ) async throws {
+        let replyPromise = channel.eventLoop.makePromise(of: Void.self)
+        channel.eventLoop.execute {
+            handler.enqueueReplyPromise(replyPromise, failureMessage: failureMessage)
+            channel.triggerUserOutboundEvent(event, promise: nil)
+        }
+        try await replyPromise.futureResult.get()
+    }
+
+    private func removeTrackedChannel(_ localID: UInt32) {
+        channels.removeValue(forKey: localID)
+        consumerTasks.removeValue(forKey: localID)
+    }
+
+    private func handlePrimaryShellClosed() async {
+        channels.removeValue(forKey: primaryShellChannelID)
+        consumerTasks.removeValue(forKey: primaryShellChannelID)
+        guard !isClosed else { return }
+        await handleTransportClosed(reason: "Remote shell closed the session.")
+    }
+
+    private func handleTransportClosed(reason: String?) async {
+        guard !isClosed else {
+            await notifyDisconnectOnce(reason: reason)
+            return
+        }
+        isClosed = true
+
+        let openChannels = Array(channels.values)
+        channels.removeAll()
+        for ch in openChannels {
+            ch.close(promise: nil)
+        }
+
+        for task in consumerTasks.values {
+            task.cancel()
+        }
+        consumerTasks.removeAll()
+
+        if let parent = parentChannel {
+            parentChannel = nil
+            parent.close(promise: nil)
+        }
+
+        await notifyDisconnectOnce(reason: reason)
+    }
+
+    private func notifyDisconnectOnce(reason: String?) async {
+        guard !hasNotifiedDisconnect else { return }
+        hasNotifiedDisconnect = true
         await callbacks.onDisconnect(reason)
     }
 
-    // MARK: - Connection Setup
+    private static func buildPrivateKey(from auth: SSHAuthConfiguration) async throws -> NIOSSHPrivateKey? {
+        guard auth.preferredMethod == .ed25519Key || auth.preferredMethod == .passwordAndKey else {
+            return nil
+        }
 
-    private func waitForReady(_ conn: NWConnection) async throws {
-        let hostName = self.host
-        let portNum = self.port
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            final class ReadyGate: @unchecked Sendable {
-                private let lock = NSLock()
-                private var finished = false
-                private let continuation: CheckedContinuation<Void, Error>
-
-                init(_ continuation: CheckedContinuation<Void, Error>) {
-                    self.continuation = continuation
-                }
-
-                func resume(with result: Result<Void, Error>) {
-                    lock.lock()
-                    defer { lock.unlock() }
-                    guard !finished else { return }
-                    finished = true
-                    continuation.resume(with: result)
-                }
+        if let enclaveRep = auth.secureEnclaveP256KeyRepresentation {
+            if auth.secureEnclaveRequiresUserPresence {
+                // Evaluate Face ID / passcode on the main actor and bind that LAContext
+                // to the key. Signing later on the NIO event loop then does not present UI.
+                return try await authenticatedSecureEnclaveKey(dataRepresentation: enclaveRep)
             }
-
-            let gate = ReadyGate(continuation)
-
-            conn.stateUpdateHandler = { state in
-                switch state {
-                case .ready:
-                    gate.resume(with: .success(()))
-                case .failed(let error):
-                    gate.resume(with: .failure(SSHClientError.connectionFailed(error.localizedDescription)))
-                case .waiting(let error):
-                    // Waiting often occurs for unreachable local hosts or refused ports
-                    if case .posix(let code) = error, code == .ECONNREFUSED {
-                        gate.resume(with: .failure(SSHClientError.connectionFailed("Connection refused by \(hostName):\(portNum).")))
-                    }
-                case .cancelled:
-                    gate.resume(with: .failure(SSHClientError.connectionFailed("Connection cancelled.")))
-                default:
-                    break
-                }
-            }
-
-            conn.start(queue: networkQueue)
+            let enclaveKey = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: enclaveRep)
+            return NIOSSHPrivateKey(secureEnclaveP256Key: enclaveKey)
         }
 
-        // Replace state handler after initial connect so future drops propagate cleanly
-        conn.stateUpdateHandler = { [weak self] state in
-            if case .failed(let error) = state {
-                Task { await self?.handleFatalError(error.localizedDescription) }
-            }
-        }
-    }
-
-    private func readServerVersionString() async throws -> String {
-        for _ in 0..<25 {
-            let line = try await readLine()
-            if line.hasPrefix("SSH-") {
-                return line
-            }
-        }
-        throw SSHClientError.protocolError("Server did not send an SSH identification string.")
-    }
-
-    // MARK: - Key Exchange (RFC 4253 + RFC 8731)
-
-    private func performKeyExchange(serverVersion: String) async throws {
-        // Build & send client KEXINIT
-        let clientKexInit = buildKexInitPayload()
-        try await sendPacket(clientKexInit)
-
-        // Read server KEXINIT
-        let serverKexInit = try await readNextControlPacket(expected: .kexInit)
-        var reader = SSHBufferReader(serverKexInit)
-        _ = try reader.readByte() // msg type 20
-        _ = try reader.readRawBytes(count: 16) // cookie
-
-        let serverKexAlgs = try reader.readNameList()
-        let serverHostKeyAlgs = try reader.readNameList()
-        let serverCiphersC2S = try reader.readNameList()
-        let serverCiphersS2C = try reader.readNameList()
-        _ = try reader.readNameList() // mac C2S
-        _ = try reader.readNameList() // mac S2C
-        _ = try reader.readNameList() // compression C2S
-        _ = try reader.readNameList() // compression S2C
-
-        guard let negotiatedKex = firstMatch(client: Self.supportedKexAlgorithms, server: serverKexAlgs) else {
-            throw SSHClientError.algorithmNegotiationFailed("KEX (server offers: \(serverKexAlgs.joined(separator: ", ")))")
-        }
-        _ = negotiatedKex
-
-        guard firstMatch(client: Self.supportedHostKeyAlgorithms, server: serverHostKeyAlgs) != nil else {
-            throw SSHClientError.algorithmNegotiationFailed("Host Key (server offers: \(serverHostKeyAlgs.joined(separator: ", ")))")
+        if let rawEd25519 = auth.ed25519PrivateKeyRaw {
+            let ed25519Key = try Curve25519.Signing.PrivateKey(rawRepresentation: rawEd25519)
+            return NIOSSHPrivateKey(ed25519Key: ed25519Key)
         }
 
-        guard let cipherC2SName = firstMatch(client: Self.supportedCiphers, server: serverCiphersC2S),
-              let cipherS2CName = firstMatch(client: Self.supportedCiphers, server: serverCiphersS2C),
-              let cipherC2S = SSHAeadCipher(rawValue: cipherC2SName),
-              let cipherS2C = SSHAeadCipher(rawValue: cipherS2CName) else {
-            throw SSHClientError.algorithmNegotiationFailed(
-                "Cipher (requires aes256-gcm@openssh.com or aes128-gcm@openssh.com; server offers: \(serverCiphersC2S.joined(separator: ", ")))"
-            )
-        }
-
-        // Curve25519 Ephemeral Key Exchange
-        let ephemeralPrivateKey = Curve25519.KeyAgreement.PrivateKey()
-        let clientEphemeralPub = ephemeralPrivateKey.publicKey.rawRepresentation
-
-        var ecdhInit = SSHBufferWriter()
-        ecdhInit.writeByte(SSHMessageType.kexECDHInit.rawValue)
-        ecdhInit.writeString(clientEphemeralPub)
-        try await sendPacket(ecdhInit.data)
-
-        // Receive KEX_ECDH_REPLY
-        let replyPayload = try await readNextControlPacket(expected: .kexECDHReply)
-        var replyReader = SSHBufferReader(replyPayload)
-        _ = try replyReader.readByte() // msg type 31
-        let serverHostKeyBlob = try replyReader.readStringData()
-        let serverEphemeralPubBytes = try replyReader.readStringData()
-        let signatureBlob = try replyReader.readStringData()
-
-        // Compute Curve25519 shared secret K
-        let serverEphemeralPub = try Curve25519.KeyAgreement.PublicKey(rawRepresentation: serverEphemeralPubBytes)
-        let sharedSecret = try ephemeralPrivateKey.sharedSecretFromKeyAgreement(with: serverEphemeralPub)
-        let sharedSecretRaw = sharedSecret.withUnsafeBytes { Data($0) }
-
-        var mpintWriter = SSHBufferWriter()
-        mpintWriter.writeUnsignedMPInt(sharedSecretRaw)
-        let sharedSecretMPInt = mpintWriter.data
-
-        // Compute exchange hash H
-        let exchangeHash = SSHCrypto.computeExchangeHash(
-            clientVersion: Self.clientVersionString,
-            serverVersion: serverVersion,
-            clientKexInit: clientKexInit,
-            serverKexInit: serverKexInit,
-            serverHostKeyBlob: serverHostKeyBlob,
-            clientEphemeralPublicKey: clientEphemeralPub,
-            serverEphemeralPublicKey: serverEphemeralPubBytes,
-            sharedSecretMPIntEncoded: sharedSecretMPInt
-        )
-
-        // Verify cryptographic host key signature over H
-        let verifiedAlgorithm = try SSHCrypto.verifyHostKeySignature(
-            hostKeyBlob: serverHostKeyBlob,
-            signatureBlob: signatureBlob,
-            exchangeHash: exchangeHash
-        )
-
-        // TOFU Known Hosts check via callback
-        let fingerprint = SSHWireCodec.sha256Fingerprint(for: serverHostKeyBlob)
-        let challenge = SSHHostKeyChallenge(
-            hostIdentifier: hostKeyIdentifier,
-            algorithm: verifiedAlgorithm,
-            fingerprintSHA256: fingerprint,
-            rawPublicKeyBase64: serverHostKeyBlob.base64EncodedString()
-        )
-        await callbacks.onStatus("Verifying host key (\(fingerprint))...")
-        let trusted = await callbacks.onVerifyHostKey(challenge)
-        guard trusted else {
-            throw SSHClientError.hostKeyRejected
-        }
-
-        if sessionID == nil {
-            sessionID = exchangeHash
-        }
-        guard let activeSessionID = sessionID else {
-            throw SSHClientError.protocolError("Missing SSH session identifier.")
-        }
-
-        // Send NEWKEYS and await server NEWKEYS
-        var newKeysWriter = SSHBufferWriter()
-        newKeysWriter.writeByte(SSHMessageType.newKeys.rawValue)
-        try await sendPacket(newKeysWriter.data)
-
-        _ = try await readNextControlPacket(expected: .newKeys)
-
-        // Derive AEAD IVs (A, B) and Keys (C, D)
-        let ivC2S = SSHCrypto.deriveKey(sharedSecretMPInt: sharedSecretMPInt, exchangeHash: exchangeHash, letter: UInt8(ascii: "A"), sessionID: activeSessionID, neededLength: cipherC2S.ivSize)
-        let ivS2C = SSHCrypto.deriveKey(sharedSecretMPInt: sharedSecretMPInt, exchangeHash: exchangeHash, letter: UInt8(ascii: "B"), sessionID: activeSessionID, neededLength: cipherS2C.ivSize)
-        let keyC2S = SSHCrypto.deriveKey(sharedSecretMPInt: sharedSecretMPInt, exchangeHash: exchangeHash, letter: UInt8(ascii: "C"), sessionID: activeSessionID, neededLength: cipherC2S.keySize)
-        let keyS2C = SSHCrypto.deriveKey(sharedSecretMPInt: sharedSecretMPInt, exchangeHash: exchangeHash, letter: UInt8(ascii: "D"), sessionID: activeSessionID, neededLength: cipherS2C.keySize)
-
-        self.sendCipher = SSHAesGcmState(cipher: cipherC2S, key: keyC2S, initialIV: ivC2S)
-        self.receiveCipher = SSHAesGcmState(cipher: cipherS2C, key: keyS2C, initialIV: ivS2C)
-    }
-
-    private func buildKexInitPayload() -> Data {
-        var writer = SSHBufferWriter()
-        writer.writeByte(SSHMessageType.kexInit.rawValue)
-
-        var cookie = Data(count: 16)
-        let _ = cookie.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, 16, $0.baseAddress!) }
-        writer.writeRawBytes(cookie)
-
-        writer.writeNameList(Self.supportedKexAlgorithms)
-        writer.writeNameList(Self.supportedHostKeyAlgorithms)
-        writer.writeNameList(Self.supportedCiphers)
-        writer.writeNameList(Self.supportedCiphers)
-        writer.writeNameList(Self.supportedMACs)
-        writer.writeNameList(Self.supportedMACs)
-        writer.writeNameList(["none"])
-        writer.writeNameList(["none"])
-        writer.writeNameList([])
-        writer.writeNameList([])
-        writer.writeBool(false) // first_kex_packet_follows
-        writer.writeUInt32(0)   // reserved
-        return writer.data
-    }
-
-    private func firstMatch(client: [String], server: [String]) -> String? {
-        for item in client where server.contains(item) {
-            return item
-        }
         return nil
     }
 
-    // MARK: - User Authentication (RFC 4252)
+    @MainActor
+    private static func authenticatedSecureEnclaveKey(dataRepresentation: Data) async throws -> NIOSSHPrivateKey {
+        let context = LAContext()
+        context.localizedCancelTitle = "Cancel"
+        // Touch ID consults this window when the signature happens a moment later on the NIO loop.
+        // Face ID and passcode use the evaluated context passed into the Secure Enclave key.
+        context.touchIDAuthenticationAllowableReuseDuration = 60
 
-    private func requestUserAuthService() async throws {
-        var writer = SSHBufferWriter()
-        writer.writeByte(SSHMessageType.serviceRequest.rawValue)
-        writer.writeString("ssh-userauth")
-        try await sendPacket(writer.data)
-
-        _ = try await readNextControlPacket(expected: .serviceAccept)
-    }
-
-    private func authenticate(auth: SSHAuthConfiguration) async throws {
-        guard let activeSessionID = sessionID else {
-            throw SSHClientError.protocolError("Missing session ID before authentication.")
-        }
-
-        var availableMethods: [String] = []
-
-        // 1. Try Ed25519 public key authentication first when key material is available
-        if let privateKeyRaw = auth.ed25519PrivateKeyRaw,
-           auth.preferredMethod == .ed25519Key || auth.preferredMethod == .passwordAndKey {
-            let (pubBlob, sigBlob) = try SSHCrypto.signEd25519UserAuth(
-                privateKeyRaw: privateKeyRaw,
-                sessionID: activeSessionID,
-                username: auth.username
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+            throw SSHClientError.authenticationFailed(
+                policyError?.localizedDescription
+                    ?? "Device authentication is not available for this Secure Enclave key."
             )
-            var req = SSHBufferWriter()
-            req.writeByte(SSHMessageType.userAuthRequest.rawValue)
-            req.writeString(auth.username)
-            req.writeString("ssh-connection")
-            req.writeString("publickey")
-            req.writeBool(true)
-            req.writeString("ssh-ed25519")
-            req.writeString(pubBlob)
-            req.writeString(sigBlob)
-            try await sendPacket(req.data)
-
-            switch try await awaitAuthResponse() {
-            case .success:
-                return
-            case .failure(let methods):
-                availableMethods = methods
-                if auth.preferredMethod == .ed25519Key && auth.password == nil {
-                    // Fall through only if user can supply interactive password
-                }
-            }
         }
 
-        // 2. Try password authentication (stored password or interactive prompt)
-        var candidatePassword = auth.password
-        if candidatePassword == nil {
-            candidatePassword = await callbacks.onRequestPassword(auth.username, host)
-        }
-
-        if let password = candidatePassword {
-            // Try direct `password` method first unless server explicitly excluded it
-            if availableMethods.isEmpty || availableMethods.contains("password") {
-                var req = SSHBufferWriter()
-                req.writeByte(SSHMessageType.userAuthRequest.rawValue)
-                req.writeString(auth.username)
-                req.writeString("ssh-connection")
-                req.writeString("password")
-                req.writeBool(false)
-                req.writeString(password)
-                try await sendPacket(req.data)
-
-                switch try await awaitAuthResponse() {
-                case .success:
-                    return
-                case .failure(let methods):
-                    availableMethods = methods
-                }
-            }
-
-            // 3. Try `keyboard-interactive` (default on macOS sshd and PAM-backed Linux servers)
-            if availableMethods.isEmpty || availableMethods.contains("keyboard-interactive") {
-                let success = try await attemptKeyboardInteractive(
-                    username: auth.username,
-                    fallbackPassword: password
-                )
-                if success { return }
-            }
-        } else if availableMethods.contains("keyboard-interactive") {
-            let success = try await attemptKeyboardInteractive(
-                username: auth.username,
-                fallbackPassword: nil
+        let approved: Bool
+        do {
+            approved = try await context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "Authorize CoffeeSSH to sign in with your Secure Enclave key."
             )
-            if success { return }
+        } catch {
+            throw SSHClientError.authenticationFailed(error.localizedDescription)
+        }
+        guard approved else {
+            throw SSHClientError.authenticationFailed("Secure Enclave authentication was cancelled.")
         }
 
-        let hint = availableMethods.isEmpty ? "Invalid credentials." : "Server accepts: \(availableMethods.joined(separator: ", "))."
-        throw SSHClientError.authenticationFailed(hint)
-    }
-
-    private enum AuthStepOutcome {
-        case success
-        case failure([String])
-    }
-
-    private func awaitAuthResponse() async throws -> AuthStepOutcome {
-        while true {
-            let packet = try await readTransportPacket()
-            guard let firstByte = packet.first else { continue }
-            if let type = SSHMessageType(rawValue: firstByte) {
-                switch type {
-                case .userAuthSuccess:
-                    return .success
-                case .userAuthFailure:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    let methods = try reader.readNameList()
-                    return .failure(methods)
-                case .userAuthBanner:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    if let banner = try? reader.readString(), !banner.isEmpty {
-                        await callbacks.onOutput(Data(banner.utf8))
-                    }
-                case .ignore, .debug, .extInfo:
-                    continue
-                case .disconnect:
-                    throw parseDisconnect(packet)
-                default:
-                    continue
-                }
-            }
-        }
-    }
-
-    private func attemptKeyboardInteractive(username: String, fallbackPassword: String?) async throws -> Bool {
-        var req = SSHBufferWriter()
-        req.writeByte(SSHMessageType.userAuthRequest.rawValue)
-        req.writeString(username)
-        req.writeString("ssh-connection")
-        req.writeString("keyboard-interactive")
-        req.writeString("")
-        req.writeString("")
-        try await sendPacket(req.data)
-
-        var usedFallbackPassword = false
-
-        while true {
-            let packet = try await readTransportPacket()
-            guard let firstByte = packet.first, let type = SSHMessageType(rawValue: firstByte) else {
-                continue
-            }
-
-            switch type {
-            case .userAuthSuccess:
-                return true
-            case .userAuthFailure:
-                return false
-            case .userAuthBanner:
-                var reader = SSHBufferReader(packet)
-                _ = try reader.readByte()
-                if let banner = try? reader.readString(), !banner.isEmpty {
-                    await callbacks.onOutput(Data(banner.utf8))
-                }
-            case .userAuthInfoRequest:
-                var reader = SSHBufferReader(packet)
-                _ = try reader.readByte()
-                let title = try reader.readString()
-                let instruction = try reader.readString()
-                _ = try reader.readString() // language tag
-                let count = Int(try reader.readUInt32())
-
-                var prompts: [SSHInteractivePrompt] = []
-                for _ in 0..<count {
-                    let text = try reader.readString()
-                    let echo = try reader.readBool()
-                    prompts.append(SSHInteractivePrompt(prompt: text, echo: echo))
-                }
-
-                let responses: [String]
-                if prompts.isEmpty {
-                    responses = []
-                } else if prompts.count == 1,
-                          !prompts[0].echo,
-                          !usedFallbackPassword,
-                          let pwd = fallbackPassword {
-                    usedFallbackPassword = true
-                    responses = [pwd]
-                } else {
-                    let challenge = SSHInteractiveChallenge(
-                        title: title.isEmpty ? "Authentication" : title,
-                        instruction: instruction,
-                        prompts: prompts
-                    )
-                    guard let answered = await callbacks.onKeyboardInteractive(challenge) else {
-                        return false
-                    }
-                    responses = answered
-                }
-
-                var respWriter = SSHBufferWriter()
-                respWriter.writeByte(SSHMessageType.userAuthInfoResponse.rawValue)
-                respWriter.writeUInt32(UInt32(responses.count))
-                for answer in responses {
-                    respWriter.writeString(answer)
-                }
-                try await sendPacket(respWriter.data)
-            case .ignore, .debug, .extInfo:
-                continue
-            case .disconnect:
-                throw parseDisconnect(packet)
-            default:
-                continue
-            }
-        }
-    }
-
-    // MARK: - Session Channel, PTY & Shell (RFC 4254)
-
-    private func openInteractiveShell(cols: Int, rows: Int) async throws {
-        // 1. CHANNEL_OPEN "session"
-        var openWriter = SSHBufferWriter()
-        openWriter.writeByte(SSHMessageType.channelOpen.rawValue)
-        openWriter.writeString("session")
-        openWriter.writeUInt32(primaryShellChannelID)
-        openWriter.writeUInt32(initialLocalWindow)
-        openWriter.writeUInt32(32_768)
-        try await sendPacket(openWriter.data)
-
-        var confirmedRemoteID: UInt32 = 0
-        var confirmedRemoteWindow: UInt32 = 0
-        var confirmedRemoteMaxPacket: UInt32 = 32_768
-
-        while true {
-            let packet = try await readTransportPacket()
-            guard let typeByte = packet.first, let type = SSHMessageType(rawValue: typeByte) else { continue }
-            switch type {
-            case .channelOpenConfirmation:
-                var reader = SSHBufferReader(packet)
-                _ = try reader.readByte()
-                _ = try reader.readUInt32() // recipient channel
-                confirmedRemoteID = try reader.readUInt32()
-                confirmedRemoteWindow = try reader.readUInt32()
-                confirmedRemoteMaxPacket = try reader.readUInt32()
-            case .channelOpenFailure:
-                var reader = SSHBufferReader(packet)
-                _ = try reader.readByte()
-                _ = try reader.readUInt32()
-                _ = try reader.readUInt32()
-                let desc = (try? reader.readString()) ?? "Channel rejected"
-                throw SSHClientError.channelOpenFailed(desc)
-            case .globalRequest:
-                try await handleGlobalRequest(packet)
-                continue
-            case .ignore, .debug, .extInfo:
-                continue
-            case .disconnect:
-                throw parseDisconnect(packet)
-            default:
-                continue
-            }
-            break
-        }
-
-        let outputCallback = callbacks.onOutput
-        channels[primaryShellChannelID] = ChannelState(
-            localID: primaryShellChannelID,
-            remoteID: confirmedRemoteID,
-            localWindowRemaining: initialLocalWindow,
-            initialLocalWindow: initialLocalWindow,
-            remoteWindowSize: confirmedRemoteWindow,
-            remoteMaxPacketSize: confirmedRemoteMaxPacket,
-            onData: outputCallback,
-            onClose: {}
+        let enclaveKey = try SecureEnclave.P256.Signing.PrivateKey(
+            dataRepresentation: dataRepresentation,
+            authenticationContext: context
         )
-
-        // 2. CHANNEL_REQUEST "pty-req"
-        var ptyWriter = SSHBufferWriter()
-        ptyWriter.writeByte(SSHMessageType.channelRequest.rawValue)
-        ptyWriter.writeUInt32(confirmedRemoteID)
-        ptyWriter.writeString("pty-req")
-        ptyWriter.writeBool(true)
-        ptyWriter.writeString(terminalType)
-        ptyWriter.writeUInt32(UInt32(max(20, cols)))
-        ptyWriter.writeUInt32(UInt32(max(5, rows)))
-        ptyWriter.writeUInt32(0)
-        ptyWriter.writeUInt32(0)
-        ptyWriter.writeString(Data([0])) // TTY_OP_END
-        try await sendPacket(ptyWriter.data)
-
-        try await awaitChannelRequestResult(requestName: "pty-req")
-
-        // 3. CHANNEL_REQUEST "shell"
-        var shellWriter = SSHBufferWriter()
-        shellWriter.writeByte(SSHMessageType.channelRequest.rawValue)
-        shellWriter.writeUInt32(confirmedRemoteID)
-        shellWriter.writeString("shell")
-        shellWriter.writeBool(true)
-        try await sendPacket(shellWriter.data)
-
-        try await awaitChannelRequestResult(requestName: "shell")
+        return NIOSSHPrivateKey(secureEnclaveP256Key: enclaveKey)
     }
 
-    private func awaitChannelRequestResult(requestName: String) async throws {
-        while true {
-            let packet = try await readTransportPacket()
-            guard let typeByte = packet.first, let type = SSHMessageType(rawValue: typeByte) else { continue }
-            switch type {
-            case .channelSuccess:
-                return
-            case .channelFailure:
-                throw SSHClientError.channelOpenFailed("Server rejected \(requestName) request.")
-            case .channelData:
-                try await handleChannelDataPacket(packet, isExtended: false)
-            case .channelExtendedData:
-                try await handleChannelDataPacket(packet, isExtended: true)
-            case .channelWindowAdjust:
-                try handleWindowAdjust(packet)
-            case .globalRequest:
-                try await handleGlobalRequest(packet)
-            case .disconnect:
-                throw parseDisconnect(packet)
+    private static func mapError(_ error: Error, authDelegate: ClientUserAuthDelegate) -> SSHClientError {
+        if let clientErr = error as? SSHClientError {
+            return clientErr
+        }
+
+        if let sshErr = error as? NIOSSHError {
+            switch sshErr.type {
+            case .keyExchangeNegotiationFailure:
+                return .algorithmNegotiationFailed(
+                    "Server must support Curve25519/ECDH key exchange, AES-GCM encryption, and an Ed25519 or ECDSA host key."
+                )
+            case .invalidHostKeyForKeyExchange:
+                return .hostKeyRejected
             default:
-                continue
+                return .protocolError(sshErr.description)
             }
         }
+
+        // Only an unfinished authentication may be explained by the delegate's detail.
+        // A detail recorded before success must not relabel a later network drop.
+        if !authDelegate.authenticationSucceeded, let detail = authDelegate.failureDetail {
+            return .authenticationFailed(detail)
+        }
+
+        return .connectionFailed(error.localizedDescription)
+    }
+}
+
+// MARK: - SwiftNIO Supporting Types (Nonisolated for EventLoop Execution)
+
+/// Validates server host keys via CoffeeSSH's TOFU Known Hosts callback using Apple `NIOSSHPublicKey`.
+private nonisolated final class HostKeyValidationDelegate: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+    private let hostKeyIdentifier: String
+    private let callbacks: SSHClientCallbacks
+
+    init(hostKeyIdentifier: String, callbacks: SSHClientCallbacks) {
+        self.hostKeyIdentifier = hostKeyIdentifier
+        self.callbacks = callbacks
     }
 
-    // MARK: - Background Receive & Keepalive Loops
-
-    private func startReceiveLoop() {
-        receiveLoopTask = Task { [weak self] in
-            guard let self else { return }
-            await self.runReceiveLoop()
-        }
-    }
-
-    private func runReceiveLoop() async {
-        while !isClosed && !Task.isCancelled {
-            do {
-                let packet = try await readTransportPacket()
-                guard let typeByte = packet.first, let type = SSHMessageType(rawValue: typeByte) else {
-                    continue
-                }
-                switch type {
-                case .channelOpenConfirmation:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    let recipient = try reader.readUInt32()
-                    let remoteID = try reader.readUInt32()
-                    let remoteWindow = try reader.readUInt32()
-                    let remoteMaxPkt = try reader.readUInt32()
-                    if let cont = pendingChannelOpens.removeValue(forKey: recipient) {
-                        cont.resume(returning: (remoteID, remoteWindow, remoteMaxPkt))
-                    }
-                case .channelOpenFailure:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    let recipient = try reader.readUInt32()
-                    _ = try reader.readUInt32()
-                    let desc = (try? reader.readString()) ?? "Channel open rejected"
-                    if let cont = pendingChannelOpens.removeValue(forKey: recipient) {
-                        cont.resume(throwing: SSHClientError.channelOpenFailed(desc))
-                    }
-                case .channelSuccess:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    let recipient = try reader.readUInt32()
-                    if let cont = pendingChannelRequests.removeValue(forKey: recipient) {
-                        cont.resume()
-                    }
-                case .channelFailure:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    let recipient = try reader.readUInt32()
-                    if let cont = pendingChannelRequests.removeValue(forKey: recipient) {
-                        cont.resume(throwing: SSHClientError.channelOpenFailed("Server rejected channel request (is SFTP enabled on the server?)."))
-                    }
-                case .channelData:
-                    try await handleChannelDataPacket(packet, isExtended: false)
-                case .channelExtendedData:
-                    try await handleChannelDataPacket(packet, isExtended: true)
-                case .channelWindowAdjust:
-                    try handleWindowAdjust(packet)
-                case .channelEOF:
-                    continue
-                case .channelClose:
-                    var reader = SSHBufferReader(packet)
-                    _ = try reader.readByte()
-                    let recipient = try reader.readUInt32()
-                    if let channel = channels.removeValue(forKey: recipient) {
-                        if let waiters = pendingWindowWaiters.removeValue(forKey: recipient) {
-                            for w in waiters { w.resume() }
-                        }
-                        var closeReply = SSHBufferWriter()
-                        closeReply.writeByte(SSHMessageType.channelClose.rawValue)
-                        closeReply.writeUInt32(channel.remoteID)
-                        try? await sendPacket(closeReply.data)
-                        await channel.onClose()
-
-                        if recipient == primaryShellChannelID {
-                            await handleFatalError("Remote shell closed the session.")
-                            return
-                        }
-                    }
-                case .globalRequest:
-                    try await handleGlobalRequest(packet)
-                case .disconnect:
-                    let err = parseDisconnect(packet)
-                    await handleFatalError(err.localizedDescription)
-                    return
-                case .channelRequest, .ignore, .debug, .extInfo, .requestSuccess, .requestFailure:
-                    continue
-                default:
-                    continue
-                }
-            } catch {
-                if !isClosed {
-                    await handleFatalError(error.localizedDescription)
-                }
-                return
-            }
-        }
-    }
-
-    private func startKeepAliveLoop(intervalSeconds: Int) {
-        keepAliveTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(intervalSeconds))
-                guard let self else { return }
-                await self.sendKeepAlive()
-            }
-        }
-    }
-
-    private func sendKeepAlive() async {
-        guard !isClosed else { return }
-        var writer = SSHBufferWriter()
-        writer.writeByte(SSHMessageType.globalRequest.rawValue)
-        writer.writeString("keepalive@openssh.com")
-        writer.writeBool(true)
-        try? await sendPacket(writer.data)
-    }
-
-    private func handleChannelDataPacket(_ packet: Data, isExtended: Bool) async throws {
-        var reader = SSHBufferReader(packet)
-        _ = try reader.readByte()
-        let recipient = try reader.readUInt32()
-        if isExtended {
-            _ = try reader.readUInt32() // data type code (stderr = 1)
-        }
-        let payload = try reader.readStringData()
-
-        guard var channel = channels[recipient] else { return }
-        if !payload.isEmpty {
-            await channel.onData(payload)
-        }
-
-        let consumed = UInt32(payload.count)
-        if channel.localWindowRemaining > consumed {
-            channel.localWindowRemaining -= consumed
-        } else {
-            channel.localWindowRemaining = 0
-        }
-
-        // Replenish local receive window once half is consumed so large outputs / downloads never stall
-        if channel.localWindowRemaining < channel.initialLocalWindow / 2 {
-            let increment = channel.initialLocalWindow - channel.localWindowRemaining
-            channel.localWindowRemaining = channel.initialLocalWindow
-            channels[recipient] = channel
-            var adjust = SSHBufferWriter()
-            adjust.writeByte(SSHMessageType.channelWindowAdjust.rawValue)
-            adjust.writeUInt32(channel.remoteID)
-            adjust.writeUInt32(increment)
-            try await sendPacket(adjust.data)
-        } else {
-            channels[recipient] = channel
-        }
-    }
-
-    private func handleWindowAdjust(_ packet: Data) throws {
-        var reader = SSHBufferReader(packet)
-        _ = try reader.readByte()
-        let recipient = try reader.readUInt32()
-        let bytesToAdd = try reader.readUInt32()
-        if var channel = channels[recipient] {
-            channel.remoteWindowSize &+= bytesToAdd
-            channels[recipient] = channel
-            if channel.remoteWindowSize > 0, let waiters = pendingWindowWaiters.removeValue(forKey: recipient) {
-                for w in waiters { w.resume() }
-            }
-        }
-    }
-
-    private func handleGlobalRequest(_ packet: Data) async throws {
-        var reader = SSHBufferReader(packet)
-        _ = try reader.readByte()
-        _ = try reader.readString()
-        let wantReply = try reader.readBool()
-        if wantReply {
-            var reply = SSHBufferWriter()
-            reply.writeByte(SSHMessageType.requestFailure.rawValue)
-            try await sendPacket(reply.data)
-        }
-    }
-
-    private func handleFatalError(_ reason: String) async {
-        guard !isClosed else { return }
-        isClosed = true
-        keepAliveTask?.cancel()
-        keepAliveTask = nil
-        receiveLoopTask?.cancel()
-        receiveLoopTask = nil
-
-        let err = SSHClientError.disconnected(reason)
-        for (_, cont) in pendingChannelOpens { cont.resume(throwing: err) }
-        pendingChannelOpens.removeAll()
-        for (_, cont) in pendingChannelRequests { cont.resume(throwing: err) }
-        pendingChannelRequests.removeAll()
-        for (_, waiters) in pendingWindowWaiters {
-            for w in waiters { w.resume() }
-        }
-        pendingWindowWaiters.removeAll()
-        let openChannels = Array(channels.values)
-        channels.removeAll()
-        for ch in openChannels {
-            await ch.onClose()
-        }
-
-        connection?.cancel()
-        connection = nil
-        await callbacks.onDisconnect(reason)
-    }
-
-    // MARK: - Packet Framing (Cleartext & AES-GCM)
-
-    private func sendPacket(_ payload: Data) async throws {
-        if var cipher = sendCipher {
-            let encrypted = try cipher.encryptPacket(payload: payload)
-            self.sendCipher = cipher
-            try await sendRaw(encrypted)
+    func validateHostKey(
+        hostKey: NIOSSHPublicKey,
+        validationCompletePromise: EventLoopPromise<Void>
+    ) {
+        let formatted = SSHWireCodec.formatOpenSSHPublicKey(hostKey)
+        guard !formatted.rawBase64.isEmpty else {
+            validationCompletePromise.fail(SSHClientError.protocolError("Server presented an invalid host key."))
             return
         }
 
-        // Cleartext binary packet framing (RFC 4253 §6)
-        let blockSize = 8
-        let unpadded = 4 + 1 + payload.count
-        var paddingLength = blockSize - (unpadded % blockSize)
-        if paddingLength < 4 {
-            paddingLength += blockSize
-        }
+        let challenge = SSHHostKeyChallenge(
+            hostIdentifier: hostKeyIdentifier,
+            algorithm: formatted.algorithm,
+            fingerprintSHA256: formatted.fingerprint,
+            rawPublicKeyBase64: formatted.rawBase64
+        )
 
-        let packetLength = UInt32(1 + payload.count + paddingLength)
-        var writer = SSHBufferWriter()
-        writer.writeUInt32(packetLength)
-        writer.writeByte(UInt8(paddingLength))
-        writer.writeRawBytes(payload)
-
-        var randomPadding = Data(count: paddingLength)
-        let _ = randomPadding.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, paddingLength, $0.baseAddress!) }
-        writer.writeRawBytes(randomPadding)
-
-        try await sendRaw(writer.data)
-    }
-
-    private func readNextControlPacket(expected: SSHMessageType) async throws -> Data {
-        while true {
-            let packet = try await readTransportPacket()
-            guard let firstByte = packet.first, let type = SSHMessageType(rawValue: firstByte) else {
-                continue
-            }
-            if type == expected {
-                return packet
-            }
-            switch type {
-            case .ignore, .debug, .extInfo:
-                continue
-            case .disconnect:
-                throw parseDisconnect(packet)
-            default:
-                throw SSHClientError.protocolError("Expected SSH message \(expected.rawValue), received \(type.rawValue).")
+        Task {
+            await callbacks.onStatus("Verifying host key (\(formatted.fingerprint))...")
+            switch await callbacks.onVerifyHostKey(challenge) {
+            case .accept:
+                validationCompletePromise.succeed(())
+            case .reject:
+                validationCompletePromise.fail(SSHClientError.hostKeyRejected)
+            case .unavailable(let reason):
+                validationCompletePromise.fail(SSHClientError.knownHostsUnavailable(reason))
             }
         }
     }
+}
 
-    private func readTransportPacket() async throws -> Data {
-        if var cipher = receiveCipher {
-            let lengthBytes = try await readExact(count: 4)
-            var lenReader = SSHBufferReader(lengthBytes)
-            let packetLength = Int(try lenReader.readUInt32())
-            guard packetLength >= 2, packetLength <= 350_000 else {
-                throw SSHClientError.protocolError("Invalid encrypted packet length: \(packetLength)")
-            }
-            let ciphertext = try await readExact(count: packetLength)
-            let tag = try await readExact(count: cipher.cipher.tagSize)
-            let payload = try cipher.decryptPacket(packetLengthBytes: lengthBytes, ciphertext: ciphertext, tag: tag)
-            self.receiveCipher = cipher
-            return payload
-        }
+/// Drives client user authentication strictly respecting the identity's configured auth method
+/// (never silently downgrading a key-only identity to password auth).
+private nonisolated final class ClientUserAuthDelegate: NIOSSHClientUserAuthenticationDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private let host: String
+    private let auth: SSHAuthConfiguration
+    private let privateKey: NIOSSHPrivateKey?
+    private let callbacks: SSHClientCallbacks
 
-        let lengthBytes = try await readExact(count: 4)
-        var lenReader = SSHBufferReader(lengthBytes)
-        let packetLength = Int(try lenReader.readUInt32())
-        guard packetLength >= 2, packetLength <= 350_000 else {
-            throw SSHClientError.protocolError("Invalid cleartext packet length: \(packetLength)")
-        }
-        let body = try await readExact(count: packetLength)
-        guard let paddingLength = body.first else {
-            throw SSHClientError.protocolError("Empty SSH packet body.")
-        }
-        let payloadEnd = body.count - Int(paddingLength)
-        guard payloadEnd >= 1 else {
-            throw SSHClientError.protocolError("Invalid SSH padding length.")
-        }
-        return Data(body[body.startIndex + 1 ..< body.startIndex + payloadEnd])
+    private var triedPublicKey = false
+    private var triedPassword = false
+    private var _failureDetail: String?
+    private var _authenticationSucceeded = false
+
+    var failureDetail: String? {
+        lock.lock()
+        defer { lock.unlock() }
+        return _failureDetail
     }
 
-    private func parseDisconnect(_ packet: Data) -> SSHClientError {
-        var reader = SSHBufferReader(packet)
-        _ = try? reader.readByte()
-        _ = try? reader.readUInt32()
-        let desc = (try? reader.readString()) ?? "Server closed connection"
-        return .disconnected(desc)
+    var authenticationSucceeded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _authenticationSucceeded
     }
 
-    // MARK: - Low-Level TCP Stream I/O
+    func markAuthenticationSucceeded() {
+        lock.lock()
+        _authenticationSucceeded = true
+        _failureDetail = nil
+        lock.unlock()
+    }
 
-    private func sendRaw(_ data: Data) async throws {
-        guard let conn = connection else {
-            throw SSHClientError.disconnected("Socket is not connected.")
-        }
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            conn.send(content: data, completion: .contentProcessed { error in
-                if let error {
-                    continuation.resume(throwing: SSHClientError.connectionFailed(error.localizedDescription))
+    init(
+        host: String,
+        auth: SSHAuthConfiguration,
+        privateKey: NIOSSHPrivateKey?,
+        callbacks: SSHClientCallbacks
+    ) {
+        self.host = host
+        self.auth = auth
+        self.privateKey = privateKey
+        self.callbacks = callbacks
+    }
+
+    func nextAuthenticationType(
+        availableMethods: NIOSSHAvailableUserAuthenticationMethods,
+        nextChallengePromise: EventLoopPromise<NIOSSHUserAuthenticationOffer?>
+    ) {
+        lock.lock()
+
+        // 1. Public key authentication (when configured and available)
+        if !triedPublicKey,
+           auth.preferredMethod == .ed25519Key || auth.preferredMethod == .passwordAndKey {
+            if let key = privateKey {
+                if availableMethods.contains(.publicKey) {
+                    triedPublicKey = true
+                    lock.unlock()
+                    nextChallengePromise.succeed(
+                        NIOSSHUserAuthenticationOffer(
+                            username: auth.username,
+                            serviceName: "",
+                            offer: .privateKey(.init(privateKey: key))
+                        )
+                    )
+                    return
                 } else {
-                    continuation.resume()
+                    triedPublicKey = true
+                    // A key+password identity can still authenticate. Don't record a terminal
+                    // failure that would later mask a network error.
+                    if auth.preferredMethod == .ed25519Key {
+                        _failureDetail = "Server does not accept public key authentication."
+                        lock.unlock()
+                        nextChallengePromise.succeed(nil)
+                        return
+                    }
                 }
-            })
-        }
-    }
-
-    private func readLine() async throws -> String {
-        while true {
-            if let newlineIndex = readBuffer.firstIndex(of: 0x0A) {
-                let lineData = readBuffer[readBuffer.startIndex ..< newlineIndex]
-                readBuffer.removeSubrange(readBuffer.startIndex ... newlineIndex)
-                var text = String(decoding: lineData, as: UTF8.self)
-                if text.hasSuffix("\r") {
-                    text.removeLast()
-                }
-                return text
-            }
-            try await fillReadBuffer()
-        }
-    }
-
-    private func readExact(count: Int) async throws -> Data {
-        while readBuffer.count < count {
-            try await fillReadBuffer()
-        }
-        let result = Data(readBuffer.prefix(count))
-        readBuffer.removeFirst(count)
-        return result
-    }
-
-    private func fillReadBuffer() async throws {
-        guard let conn = connection else {
-            throw SSHClientError.disconnected("Connection closed.")
-        }
-        let chunk: Data = try await withCheckedThrowingContinuation { continuation in
-            conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
-                if let error {
-                    continuation.resume(throwing: SSHClientError.disconnected(error.localizedDescription))
-                } else if let data, !data.isEmpty {
-                    continuation.resume(returning: data)
-                } else if isComplete {
-                    continuation.resume(throwing: SSHClientError.disconnected("Remote host closed the connection."))
-                } else {
-                    continuation.resume(throwing: SSHClientError.disconnected("EOF from remote host."))
-                }
+            } else if auth.preferredMethod == .ed25519Key {
+                _failureDetail = "No SSH private key is configured for this identity."
+                lock.unlock()
+                nextChallengePromise.succeed(nil)
+                return
             }
         }
-        readBuffer.append(chunk)
+
+        // 2. Enforce strict key-only policy: do NOT fall back to password auth
+        if auth.preferredMethod == .ed25519Key {
+            if _failureDetail == nil {
+                _failureDetail = "Server rejected the SSH public key."
+            }
+            lock.unlock()
+            nextChallengePromise.succeed(nil)
+            return
+        }
+
+        // 3. Password authentication (for `.password` or `.passwordAndKey`)
+        if !triedPassword {
+            guard availableMethods.contains(.password) else {
+                _failureDetail = "Server does not accept password authentication (enable PasswordAuthentication or use an Ed25519/ECDSA SSH key)."
+                lock.unlock()
+                nextChallengePromise.succeed(nil)
+                return
+            }
+
+            triedPassword = true
+            let storedPassword = auth.password
+            let username = auth.username
+            let targetHost = host
+            let cbs = callbacks
+            lock.unlock()
+
+            if let storedPassword, !storedPassword.isEmpty {
+                nextChallengePromise.succeed(
+                    NIOSSHUserAuthenticationOffer(
+                        username: username,
+                        serviceName: "",
+                        offer: .password(.init(password: storedPassword))
+                    )
+                )
+            } else {
+                Task {
+                    if let entered = await cbs.onRequestPassword(username, targetHost) {
+                        nextChallengePromise.succeed(
+                            NIOSSHUserAuthenticationOffer(
+                                username: username,
+                                serviceName: "",
+                                offer: .password(.init(password: entered))
+                            )
+                        )
+                    } else {
+                        self.setFailureDetail("Password authentication cancelled.")
+                        nextChallengePromise.succeed(nil)
+                    }
+                }
+            }
+            return
+        }
+
+        if _failureDetail == nil {
+            _failureDetail = "Invalid credentials or unsupported authentication method."
+        }
+        lock.unlock()
+        nextChallengePromise.succeed(nil)
+    }
+
+    private func setFailureDetail(_ message: String) {
+        lock.lock()
+        _failureDetail = message
+        lock.unlock()
+    }
+}
+
+/// Observes parent SSH connection events (`UserAuthSuccessEvent`, login banners, errors, and close).
+private nonisolated final class TransportLifecycleHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = Any
+
+    private var authPromise: EventLoopPromise<Void>?
+    private let userAuthDelegate: ClientUserAuthDelegate
+    private let callbacks: SSHClientCallbacks
+    private let onTransportClosed: @Sendable (String?) -> Void
+    private var lastError: Error?
+
+    init(
+        authPromise: EventLoopPromise<Void>,
+        userAuthDelegate: ClientUserAuthDelegate,
+        callbacks: SSHClientCallbacks,
+        onTransportClosed: @escaping @Sendable (String?) -> Void
+    ) {
+        self.authPromise = authPromise
+        self.userAuthDelegate = userAuthDelegate
+        self.callbacks = callbacks
+        self.onTransportClosed = onTransportClosed
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is UserAuthSuccessEvent {
+            userAuthDelegate.markAuthenticationSucceeded()
+            if let promise = authPromise {
+                authPromise = nil
+                promise.succeed(())
+            }
+            return
+        }
+
+        if let banner = event as? NIOUserAuthBannerEvent, !banner.message.isEmpty {
+            let bannerData = Data(banner.message.utf8)
+            let onOutput = callbacks.onOutput
+            Task { await onOutput(bannerData) }
+            return
+        }
+
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        lastError = error
+        if let promise = authPromise {
+            authPromise = nil
+            promise.fail(error)
+        }
+        context.close(promise: nil)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        let failureError: Error
+        if let lastError {
+            failureError = lastError
+        } else if authPromise != nil,
+                  !userAuthDelegate.authenticationSucceeded,
+                  let detail = userAuthDelegate.failureDetail {
+            failureError = SSHClientError.authenticationFailed(detail)
+        } else {
+            failureError = SSHClientError.disconnected("Remote host closed the connection.")
+        }
+
+        if let promise = authPromise {
+            authPromise = nil
+            promise.fail(failureError)
+        } else {
+            onTransportClosed(failureError.localizedDescription)
+        }
+
+        context.fireChannelInactive()
+    }
+}
+
+/// Handles inbound data and channel-request replies on a multiplexed `.session` child channel.
+/// Yields data synchronously into a FIFO `AsyncStream` to guarantee strict packet ordering.
+private nonisolated final class SessionChannelHandler: ChannelInboundHandler, @unchecked Sendable {
+    typealias InboundIn = SSHChannelData
+
+    private let forwardStdErr: Bool
+    private let continuation: AsyncStream<Data>.Continuation
+
+    private var pendingReplies: [(promise: EventLoopPromise<Void>, failureMessage: String)] = []
+    private var didFinishStream = false
+
+    init(
+        forwardStdErr: Bool,
+        continuation: AsyncStream<Data>.Continuation
+    ) {
+        self.forwardStdErr = forwardStdErr
+        self.continuation = continuation
+    }
+
+    func enqueueReplyPromise(_ promise: EventLoopPromise<Void>, failureMessage: String) {
+        pendingReplies.append((promise, failureMessage))
+    }
+
+    func channelRead(context: ChannelHandlerContext, data: NIOAny) {
+        let channelData = unwrapInboundIn(data)
+        guard case .byteBuffer(let buffer) = channelData.data else {
+            return
+        }
+
+        let shouldForward: Bool
+        switch channelData.type {
+        case .channel:
+            shouldForward = true
+        case .stdErr:
+            shouldForward = forwardStdErr
+        default:
+            shouldForward = false
+        }
+
+        guard shouldForward, buffer.readableBytes > 0 else { return }
+        continuation.yield(Data(buffer.readableBytesView))
+    }
+
+    func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
+        if event is ChannelSuccessEvent {
+            if !pendingReplies.isEmpty {
+                let next = pendingReplies.removeFirst()
+                next.promise.succeed(())
+            }
+            return
+        }
+
+        if event is ChannelFailureEvent {
+            if !pendingReplies.isEmpty {
+                let next = pendingReplies.removeFirst()
+                next.promise.fail(SSHClientError.channelOpenFailed(next.failureMessage))
+            }
+            return
+        }
+
+        if let channelEvent = event as? ChannelEvent, channelEvent == .inputClosed {
+            context.close(promise: nil)
+            return
+        }
+
+        context.fireUserInboundEventTriggered(event)
+    }
+
+    func errorCaught(context: ChannelHandlerContext, error: Error) {
+        failPendingReplies(with: error)
+        context.close(promise: nil)
+    }
+
+    func channelInactive(context: ChannelHandlerContext) {
+        failPendingReplies(with: SSHClientError.disconnected("SSH session channel closed."))
+        if !didFinishStream {
+            didFinishStream = true
+            continuation.finish()
+        }
+        context.fireChannelInactive()
+    }
+
+    private func failPendingReplies(with error: Error) {
+        let replies = pendingReplies
+        pendingReplies.removeAll()
+        for entry in replies {
+            entry.promise.fail(error)
+        }
     }
 }

@@ -1,6 +1,7 @@
 import CommonCrypto
 import CryptoKit
 import Foundation
+import NIOSSH
 
 // MARK: - OpenSSH Private Key Parser (openssh-key-v1)
 
@@ -138,19 +139,15 @@ nonisolated enum OpenSSHKeyParser {
             throw OpenSSHKeyError.malformedKeyData("Ed25519 public/private key mismatch.")
         }
 
-        let pubBlob = SSHWireCodec.encodeEd25519PublicKeyBlob(publicKeyBytes)
-        let base64Pub = pubBlob.base64EncodedString()
+        let sshPublicKey = NIOSSHPrivateKey(ed25519Key: signingKey).publicKey
         let cleanComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        let openSSHPublic = cleanComment.isEmpty
-            ? "ssh-ed25519 \(base64Pub)"
-            : "ssh-ed25519 \(base64Pub) \(cleanComment)"
-        let fingerprint = SSHWireCodec.sha256Fingerprint(for: pubBlob)
+        let formatted = SSHWireCodec.formatOpenSSHPublicKey(sshPublicKey, comment: cleanComment)
 
         return ParsedOpenSSHKey(
             keyType: keyType,
             ed25519PrivateKeyRaw: seed32,
-            publicKeyOpenSSH: openSSHPublic,
-            fingerprintSHA256: fingerprint,
+            publicKeyOpenSSH: formatted.openSSH,
+            fingerprintSHA256: formatted.fingerprint,
             comment: cleanComment
         )
     }

@@ -57,12 +57,6 @@ struct PendingPasswordPrompt: Identifiable {
     let resolve: (String?) -> Void
 }
 
-struct PendingInteractivePrompt: Identifiable {
-    let id = UUID()
-    let challenge: SSHInteractiveChallenge
-    let resolve: ([String]?) -> Void
-}
-
 // MARK: - Special Key Identifiers
 
 enum TerminalSpecialKey: String, CaseIterable, Identifiable, Sendable {
@@ -119,7 +113,11 @@ final class TerminalSession: Identifiable {
     // Active security/auth prompts
     var pendingHostKeyPrompt: PendingHostKeyPrompt?
     var pendingPasswordPrompt: PendingPasswordPrompt?
-    var pendingInteractivePrompt: PendingInteractivePrompt?
+
+    /// Set while the app lock is up so hardware keys and the accessory bar cannot reach the PTY.
+    var inputSuppressed: Bool = false
+    /// Bumped on start and disconnect so a cancelled connect cannot overwrite the new session's state.
+    private var connectGeneration: UInt64 = 0
 
     // Rendered lines snapshot driven by emulator updates
     private(set) var renderedLines: [RenderedTerminalLine] = []
@@ -153,10 +151,10 @@ final class TerminalSession: Identifiable {
     // MARK: - Connection Lifecycle
 
     func start() {
+        connectGeneration &+= 1
         connectTask?.cancel()
-        pendingHostKeyPrompt = nil
-        pendingPasswordPrompt = nil
-        pendingInteractivePrompt = nil
+        connectTask = nil
+        cancelPendingPrompts()
 
         if connection.isLocalDemo {
             startDemoSession()
@@ -175,8 +173,10 @@ final class TerminalSession: Identifiable {
     }
 
     func disconnect() async {
+        connectGeneration &+= 1
         connectTask?.cancel()
         connectTask = nil
+        cancelPendingPrompts()
         demoShell = nil
 
         if let client = sshClient {
@@ -227,12 +227,17 @@ final class TerminalSession: Identifiable {
         let identity = store.identity(for: connection)
         let savedPassword = identity.flatMap { KeychainService.loadPassword(for: $0.id) }
         let savedPrivateKey = identity.flatMap { KeychainService.loadPrivateKey(for: $0.id) }
+        let savedSecureEnclaveKey = identity.flatMap { KeychainService.loadSecureEnclaveKeyRepresentation(for: $0.id) }
         let authMethod = identity?.authMethod ?? .password
+        let secureEnclaveRequiresPresence = identity?.effectiveKeyType == .secureEnclaveP256
+            && identity?.keyRequiresBiometrics == true
 
         let authConfig = SSHAuthConfiguration(
             username: effectiveUsername,
             password: savedPassword,
             ed25519PrivateKeyRaw: savedPrivateKey,
+            secureEnclaveP256KeyRepresentation: savedSecureEnclaveKey,
+            secureEnclaveRequiresUserPresence: secureEnclaveRequiresPresence,
             preferredMethod: authMethod
         )
 
@@ -244,13 +249,10 @@ final class TerminalSession: Identifiable {
                 await self?.handleOutputData(data)
             },
             onVerifyHostKey: { [weak self] challenge in
-                await self?.verifyHostKey(challenge) ?? false
+                await self?.verifyHostKey(challenge) ?? .reject
             },
             onRequestPassword: { [weak self] username, host in
                 await self?.requestPassword(username: username, host: host)
-            },
-            onKeyboardInteractive: { [weak self] challenge in
-                await self?.requestInteractiveAuth(challenge)
             },
             onDisconnect: { [weak self] reason in
                 await self?.handleDisconnect(reason)
@@ -270,6 +272,7 @@ final class TerminalSession: Identifiable {
         let initialRows = emulator.rows
         let keepAlive = store.settings.keepAliveIntervalSeconds
         let startupCmd = connection.startupCommand
+        let generation = connectGeneration
 
         connectTask = Task { [weak self] in
             do {
@@ -279,11 +282,14 @@ final class TerminalSession: Identifiable {
                     initialRows: initialRows,
                     keepAliveSeconds: keepAlive
                 )
-                if !startupCmd.isEmpty {
+                guard let self, self.connectGeneration == generation else { return }
+                if !startupCmd.isEmpty, !self.inputSuppressed {
                     await client.sendData(Data((startupCmd + "\r").utf8))
                 }
             } catch {
-                self?.handleConnectError(error.localizedDescription)
+                guard let self, self.connectGeneration == generation else { return }
+                if Task.isCancelled { return }
+                self.handleConnectError(error.localizedDescription)
             }
         }
     }
@@ -318,20 +324,11 @@ final class TerminalSession: Identifiable {
 
     // MARK: - Interactive Security Callbacks
 
-    private func verifyHostKey(_ challenge: SSHHostKeyChallenge) async -> Bool {
-        guard let store else { return false }
-        let check = store.verifyKnownHost(
-            hostIdentifier: challenge.hostIdentifier,
-            rawPublicKeyBase64: challenge.rawPublicKeyBase64
-        )
-
-        switch check {
-        case .trusted:
-            return true
-        case .unknownHost:
-            return await presentHostKeyPrompt(challenge: challenge, mismatchExpected: nil)
-        case .keyMismatch(let expected):
-            return await presentHostKeyPrompt(challenge: challenge, mismatchExpected: expected)
+    private func verifyHostKey(_ challenge: SSHHostKeyChallenge) async -> SSHHostKeyVerdict {
+        guard let store else { return .reject }
+        return await store.evaluateHostKey(challenge) { [weak self] challenge, mismatchExpected in
+            guard let self else { return false }
+            return await self.presentHostKeyPrompt(challenge: challenge, mismatchExpected: mismatchExpected)
         }
     }
 
@@ -341,22 +338,20 @@ final class TerminalSession: Identifiable {
                 challenge: challenge,
                 mismatchExpectedFingerprint: mismatchExpected
             ) { [weak self] accepted in
-                guard let self else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                self.pendingHostKeyPrompt = nil
-                if accepted {
-                    self.store?.trustHostKey(
-                        hostIdentifier: challenge.hostIdentifier,
-                        algorithm: challenge.algorithm,
-                        fingerprintSHA256: challenge.fingerprintSHA256,
-                        rawPublicKeyBase64: challenge.rawPublicKeyBase64
-                    )
-                }
+                self?.pendingHostKeyPrompt = nil
                 continuation.resume(returning: accepted)
             }
         }
+    }
+
+    /// Resumes host-key and password continuations so a cancelled connect cannot hang or prompt later.
+    private func cancelPendingPrompts() {
+        let hostPrompt = pendingHostKeyPrompt
+        let passwordPrompt = pendingPasswordPrompt
+        pendingHostKeyPrompt = nil
+        pendingPasswordPrompt = nil
+        hostPrompt?.resolve(false)
+        passwordPrompt?.resolve(nil)
     }
 
     private func requestPassword(username: String, host: String) async -> String? {
@@ -368,19 +363,10 @@ final class TerminalSession: Identifiable {
         }
     }
 
-    private func requestInteractiveAuth(_ challenge: SSHInteractiveChallenge) async -> [String]? {
-        await withCheckedContinuation { continuation in
-            pendingInteractivePrompt = PendingInteractivePrompt(challenge: challenge) { [weak self] responses in
-                self?.pendingInteractivePrompt = nil
-                continuation.resume(returning: responses)
-            }
-        }
-    }
-
     // MARK: - Input Handling (PTY Direct Typing + Accessory Bar)
 
     func sendTextInput(_ text: String) {
-        guard !text.isEmpty else { return }
+        guard !inputSuppressed, !text.isEmpty else { return }
 
         // If sticky Ctrl or Alt modifier is active, apply it to the first typed character
         if (isCtrlActive || isAltActive), let first = text.first {
@@ -413,6 +399,46 @@ final class TerminalSession: Identifiable {
         sendRawBytes(Data(normalized.utf8))
     }
 
+    /// True when a paste could execute a command or inject a terminal control sequence.
+    /// Tab is allowed: indented snippets are common and do not execute by themselves.
+    /// ESC, C1 CSI, newlines, and other C0 controls (including ^C and ^D) require confirmation.
+    nonisolated static func containsMultilineOrControlExecution(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let value = scalar.value
+            if value == 0x09 { return false }
+            if value < 0x20 || value == 0x9B { return true }
+            return false
+        }
+    }
+
+    /// Encodes clipboard text for PTY transmission. When the remote shell has enabled
+    /// DEC private mode 2004 (bracketed paste), wraps the payload in `ESC [ 200 ~ ... ESC [ 201 ~`.
+    /// Every ESC (U+001B) and C1 CSI (U+009B) code point is dropped from the body so a nested
+    /// fragment such as `ESC [ 2` + `ESC [ 200 ~` + `01 ~` cannot reassemble `ESC [ 201 ~`
+    /// and end the paste early.
+    nonisolated static func encodePastePayload(_ text: String, bracketedPasteMode: Bool) -> Data {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\r")
+            .replacingOccurrences(of: "\n", with: "\r")
+
+        guard bracketedPasteMode else {
+            return Data(normalized.utf8)
+        }
+
+        var body = String.UnicodeScalarView()
+        body.reserveCapacity(normalized.unicodeScalars.count)
+        for scalar in normalized.unicodeScalars where scalar.value != 0x1B && scalar.value != 0x9B {
+            body.append(scalar)
+        }
+        return Data("\u{1B}[200~\(String(body))\u{1B}[201~".utf8)
+    }
+
+    func sendPastedText(_ text: String) {
+        guard !inputSuppressed, !text.isEmpty else { return }
+        let payload = Self.encodePastePayload(text, bracketedPasteMode: emulator.bracketedPasteMode)
+        sendRawBytes(payload)
+    }
+
     func sendBackspace() {
         sendRawBytes(Data([0x7F]))
     }
@@ -427,6 +453,7 @@ final class TerminalSession: Identifiable {
     }
 
     func sendSpecialKey(_ key: TerminalSpecialKey) {
+        guard !inputSuppressed else { return }
         let appCursor = emulator.applicationCursorKeys
 
         switch key {
@@ -484,7 +511,7 @@ final class TerminalSession: Identifiable {
     }
 
     func sendRawBytes(_ data: Data) {
-        guard !data.isEmpty else { return }
+        guard !inputSuppressed, !data.isEmpty else { return }
         if let demoShell {
             demoShell.receiveInput(data)
         } else if let sshClient {

@@ -63,6 +63,34 @@ enum ConnectionBadgeColor: String, Codable, CaseIterable, Identifiable, Sendable
 
 // MARK: - Identity Model
 
+nonisolated enum SSHKeyType: String, Codable, CaseIterable, Identifiable, Sendable {
+    case ed25519
+    case secureEnclaveP256
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .ed25519: return "Ed25519 (Keychain)"
+        case .secureEnclaveP256: return "Secure Enclave P-256 (Hardware)"
+        }
+    }
+
+    var shortBadge: String {
+        switch self {
+        case .ed25519: return "Ed25519"
+        case .secureEnclaveP256: return "Secure Enclave"
+        }
+    }
+
+    var iconName: String {
+        switch self {
+        case .ed25519: return "key.viewfinder"
+        case .secureEnclaveP256: return "cpu"
+        }
+    }
+}
+
 nonisolated enum SSHAuthMethod: String, Codable, CaseIterable, Identifiable, Sendable {
     case password
     case ed25519Key
@@ -73,7 +101,7 @@ nonisolated enum SSHAuthMethod: String, Codable, CaseIterable, Identifiable, Sen
     var displayName: String {
         switch self {
         case .password: return "Password"
-        case .ed25519Key: return "Ed25519 SSH Key"
+        case .ed25519Key: return "SSH Key"
         case .passwordAndKey: return "Key + Password Fallback"
         }
     }
@@ -92,12 +120,24 @@ struct SSHIdentity: Identifiable, Codable, Hashable, Sendable {
     var nickname: String
     var username: String
     var authMethod: SSHAuthMethod = .password
-    /// Public key in OpenSSH authorized_keys format (`ssh-ed25519 AAAA... comment`).
-    /// Private key material and passwords are stored exclusively in Keychain.
+    /// Public key in OpenSSH authorized_keys format (`ssh-ed25519 AAAA...` or `ecdsa-sha2-nistp256 AAAA...`).
+    /// Private key material and passwords are stored exclusively in Keychain / Secure Enclave.
     var publicKeyOpenSSH: String?
     /// SHA-256 fingerprint (`SHA256:...`) of the public key, if present.
     var keyFingerprint: String?
+    /// Cryptographic backing for the identity's SSH key (nil defaults to `.ed25519` for backwards compatibility).
+    var keyType: SSHKeyType? = nil
+    /// Whether signing with this key requires Face ID / Touch ID / device passcode via Secure Enclave access control.
+    var requiresBiometrics: Bool? = nil
     var createdAt: Date = Date()
+
+    var effectiveKeyType: SSHKeyType {
+        keyType ?? .ed25519
+    }
+
+    var keyRequiresBiometrics: Bool {
+        requiresBiometrics ?? false
+    }
 }
 
 // MARK: - Snippet Model
@@ -350,4 +390,27 @@ struct AppSettings: Codable, Equatable, Sendable {
     var showSnippetsBarByDefault: Bool = true
     var terminalType: String = "xterm-256color"
     var keepAliveIntervalSeconds: Int = 30
+    var requireBiometricAppLock: Bool = false
+    var hideScreenInAppSwitcher: Bool = true
+    var confirmMultilinePaste: Bool = true
+    /// Set after known hosts have been copied from `store.json` into the Keychain.
+    /// Later launches ignore any host keys still sitting in the JSON file.
+    var didMigrateKnownHostsToKeychain: Bool = false
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        defaultThemeID = try container.decodeIfPresent(String.self, forKey: .defaultThemeID) ?? TerminalTheme.solarizedDark.id
+        defaultFontSize = try container.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? 13.0
+        enableHaptics = try container.decodeIfPresent(Bool.self, forKey: .enableHaptics) ?? true
+        keepScreenAwake = try container.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
+        showSnippetsBarByDefault = try container.decodeIfPresent(Bool.self, forKey: .showSnippetsBarByDefault) ?? true
+        terminalType = try container.decodeIfPresent(String.self, forKey: .terminalType) ?? "xterm-256color"
+        keepAliveIntervalSeconds = try container.decodeIfPresent(Int.self, forKey: .keepAliveIntervalSeconds) ?? 30
+        requireBiometricAppLock = try container.decodeIfPresent(Bool.self, forKey: .requireBiometricAppLock) ?? false
+        hideScreenInAppSwitcher = try container.decodeIfPresent(Bool.self, forKey: .hideScreenInAppSwitcher) ?? true
+        confirmMultilinePaste = try container.decodeIfPresent(Bool.self, forKey: .confirmMultilinePaste) ?? true
+        didMigrateKnownHostsToKeychain = try container.decodeIfPresent(Bool.self, forKey: .didMigrateKnownHostsToKeychain) ?? false
+    }
 }

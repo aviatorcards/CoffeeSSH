@@ -13,7 +13,11 @@ struct IdentityEditorView: View {
     @State private var password: String
     @State private var publicKeyOpenSSH: String?
     @State private var keyFingerprint: String?
+    @State private var keyType: SSHKeyType
+    @State private var keyRequiresBiometrics: Bool
+    @State private var requireBiometricsForNewHardwareKey: Bool
     @State private var pendingNewPrivateKeyRaw: Data?
+    @State private var pendingNewSecureEnclaveKeyData: Data?
     @State private var copiedPublicKey = false
     @State private var showImportKeySheet = false
     @State private var errorMessage: String?
@@ -29,6 +33,9 @@ struct IdentityEditorView: View {
         _password = State(initialValue: identity.flatMap { KeychainService.loadPassword(for: $0.id) } ?? "")
         _publicKeyOpenSSH = State(initialValue: identity?.publicKeyOpenSSH)
         _keyFingerprint = State(initialValue: identity?.keyFingerprint)
+        _keyType = State(initialValue: identity?.effectiveKeyType ?? .ed25519)
+        _keyRequiresBiometrics = State(initialValue: identity?.keyRequiresBiometrics ?? false)
+        _requireBiometricsForNewHardwareKey = State(initialValue: identity?.keyRequiresBiometrics ?? true)
     }
 
     private var canSave: Bool {
@@ -59,10 +66,15 @@ struct IdentityEditorView: View {
                         if let pubKey = publicKeyOpenSSH, let fp = keyFingerprint {
                             VStack(alignment: .leading, spacing: 8) {
                                 HStack {
-                                    Label("Ed25519 Key Ready", systemImage: "checkmark.seal.fill")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.green)
+                                    Label(
+                                        keyType == .secureEnclaveP256 ? "Secure Enclave Key Ready" : "Ed25519 Key Ready",
+                                        systemImage: keyType == .secureEnclaveP256 ? "cpu.fill" : "checkmark.seal.fill"
+                                    )
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(keyType == .secureEnclaveP256 ? .teal : .green)
+
                                     Spacer()
+
                                     Button {
                                         ClipboardHelper.copy(pubKey)
                                         copiedPublicKey = true
@@ -72,6 +84,19 @@ struct IdentityEditorView: View {
                                     }
                                     .buttonStyle(.bordered)
                                     .controlSize(.small)
+                                }
+
+                                if keyType == .secureEnclaveP256 {
+                                    HStack(spacing: 6) {
+                                        Label("Hardware-Backed P-256", systemImage: "lock.shield.fill")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(.teal)
+                                        if keyRequiresBiometrics {
+                                            Text("• Face ID / Passcode Required")
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
                                 }
 
                                 Text(fp)
@@ -88,32 +113,57 @@ struct IdentityEditorView: View {
                             }
                             .padding(.vertical, 4)
 
+                            if SSHStore.isSecureEnclaveAvailable {
+                                Toggle("Require Face ID / Passcode for New Hardware Key", isOn: $requireBiometricsForNewHardwareKey)
+                                    .font(.subheadline)
+
+                                Button {
+                                    generateSecureEnclaveKey()
+                                } label: {
+                                    Label("Generate Hardware Key (Secure Enclave P-256)", systemImage: "cpu")
+                                }
+                            }
+
                             Button {
                                 showImportKeySheet = true
                             } label: {
-                                Label("Import Different Key (Files / Paste)", systemImage: "square.and.arrow.down")
+                                Label("Import Different Ed25519 Key (Files / Paste)", systemImage: "square.and.arrow.down")
                             }
 
                             Button("Regenerate Ed25519 Keypair", role: .destructive) {
-                                generateKey()
+                                generateEd25519Key()
                             }
                         } else {
-                            Button {
-                                showImportKeySheet = true
-                            } label: {
-                                Label("Import Existing Key (Files / Paste)", systemImage: "square.and.arrow.down")
+                            if SSHStore.isSecureEnclaveAvailable {
+                                Toggle("Require Face ID / Passcode to Sign", isOn: $requireBiometricsForNewHardwareKey)
+
+                                Button {
+                                    generateSecureEnclaveKey()
+                                } label: {
+                                    Label("Generate Hardware Key (Secure Enclave P-256)", systemImage: "cpu")
+                                }
+                            } else {
+                                Label("Secure Enclave hardware keys require a physical Apple device.", systemImage: "cpu")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
 
                             Button {
-                                generateKey()
+                                generateEd25519Key()
                             } label: {
                                 Label("Generate New Ed25519 Keypair", systemImage: "key.radiowaves.forward")
                             }
+
+                            Button {
+                                showImportKeySheet = true
+                            } label: {
+                                Label("Import Existing Ed25519 Key (Files / Paste)", systemImage: "square.and.arrow.down")
+                            }
                         }
                     } header: {
-                        Text("SSH Keypair (Keychain)")
+                        Text("SSH Keypair (Secure Enclave / Keychain)")
                     } footer: {
-                        Text("Import an existing OpenSSH Ed25519 key (unencrypted or passphrase-protected) or generate a new one with CryptoKit. Private keys are stored exclusively in your device Keychain.")
+                        Text("Secure Enclave P-256 keys are generated in hardware and can never be exported; optionally require Face ID, Touch ID, or device passcode on every login. Ed25519 keys are stored exclusively in your device Keychain.")
                     }
                 }
 
@@ -153,9 +203,13 @@ struct IdentityEditorView: View {
             .sheet(isPresented: $showImportKeySheet) {
                 ImportSSHKeySheet { parsed in
                     pendingNewPrivateKeyRaw = parsed.ed25519PrivateKeyRaw
+                    pendingNewSecureEnclaveKeyData = nil
                     publicKeyOpenSSH = parsed.publicKeyOpenSSH
                     keyFingerprint = parsed.fingerprintSHA256
+                    keyType = .ed25519
+                    keyRequiresBiometrics = false
                     copiedPublicKey = false
+                    errorMessage = nil
                     if nickname.trimmingCharacters(in: .whitespaces).isEmpty && !parsed.comment.isEmpty {
                         nickname = parsed.comment
                     }
@@ -171,14 +225,39 @@ struct IdentityEditorView: View {
         }
     }
 
-    private func generateKey() {
+    private func generateEd25519Key() {
         let userLabel = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let comment = userLabel.isEmpty ? "coffeessh" : "\(userLabel)@coffeessh"
         let generated = store.generateEd25519KeyPair(comment: comment)
         pendingNewPrivateKeyRaw = generated.privateKeyRaw
+        pendingNewSecureEnclaveKeyData = nil
         publicKeyOpenSSH = generated.openSSHPublicKey
         keyFingerprint = generated.fingerprint
+        keyType = .ed25519
+        keyRequiresBiometrics = false
         copiedPublicKey = false
+        errorMessage = nil
+    }
+
+    private func generateSecureEnclaveKey() {
+        let userLabel = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let comment = userLabel.isEmpty ? "coffeessh-se" : "\(userLabel)@coffeessh-se"
+        do {
+            let generated = try store.generateSecureEnclaveP256KeyPair(
+                comment: comment,
+                requireBiometrics: requireBiometricsForNewHardwareKey
+            )
+            pendingNewSecureEnclaveKeyData = generated.dataRepresentation
+            pendingNewPrivateKeyRaw = nil
+            publicKeyOpenSSH = generated.openSSHPublicKey
+            keyFingerprint = generated.fingerprint
+            keyType = .secureEnclaveP256
+            keyRequiresBiometrics = requireBiometricsForNewHardwareKey
+            copiedPublicKey = false
+            errorMessage = nil
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     private func saveIdentity() {
@@ -192,6 +271,8 @@ struct IdentityEditorView: View {
             authMethod: authMethod,
             publicKeyOpenSSH: publicKeyOpenSSH,
             keyFingerprint: keyFingerprint,
+            keyType: publicKeyOpenSSH == nil ? nil : keyType,
+            requiresBiometrics: publicKeyOpenSSH == nil ? nil : keyRequiresBiometrics,
             createdAt: existingIdentity?.createdAt ?? Date()
         )
 
@@ -199,7 +280,8 @@ struct IdentityEditorView: View {
             try store.upsertIdentity(
                 identity,
                 password: password,
-                privateKeyData: pendingNewPrivateKeyRaw
+                privateKeyData: pendingNewPrivateKeyRaw,
+                secureEnclaveKeyData: pendingNewSecureEnclaveKeyData
             )
             dismiss()
         } catch {
