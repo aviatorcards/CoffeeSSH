@@ -73,6 +73,20 @@ final class SSHStore {
         self.snippets = snapshot.snippets
         self.knownHosts = snapshot.knownHosts
         self.settings = snapshot.settings
+        if rebrandLegacyDemoHosts() {
+            save()
+        }
+    }
+
+    /// Builds from before the CoffeeSSH rename saved the demo host as `demo.juiceterm.local`.
+    private func rebrandLegacyDemoHosts() -> Bool {
+        let legacyHost = "demo.juiceterm.local"
+        var changed = false
+        for index in connections.indices where connections[index].host.caseInsensitiveCompare(legacyHost) == .orderedSame {
+            connections[index].host = "demo.coffeessh.local"
+            changed = true
+        }
+        return changed
     }
 
     func save() {
