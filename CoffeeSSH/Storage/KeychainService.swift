@@ -1,7 +1,8 @@
 import Foundation
 import Security
 
-/// Lightweight Keychain wrapper for storing SSH passwords and Ed25519 private keys.
+/// Lightweight Keychain wrapper for storing SSH passwords, Ed25519 private keys,
+/// Secure Enclave P-256 key representations, and integrity-protected Known Hosts entries.
 /// Uses the app's private Keychain container (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`),
 /// requiring no paid Apple Developer account or Keychain Sharing entitlements.
 struct KeychainService: Sendable {
@@ -53,9 +54,48 @@ struct KeychainService: Sendable {
         deleteData(account: "ed25519.\(identityID.uuidString)")
     }
 
+    /// Stores the opaque Secure Enclave `dataRepresentation` handle (non-exportable hardware key reference).
+    static func saveSecureEnclaveKeyRepresentation(_ dataRepresentation: Data, for identityID: UUID) throws {
+        try saveData(dataRepresentation, account: "se_p256.\(identityID.uuidString)")
+    }
+
+    static func loadSecureEnclaveKeyRepresentation(for identityID: UUID) -> Data? {
+        loadData(account: "se_p256.\(identityID.uuidString)")
+    }
+
+    static func deleteSecureEnclaveKeyRepresentation(for identityID: UUID) {
+        deleteData(account: "se_p256.\(identityID.uuidString)")
+    }
+
     static func deleteAllSecrets(for identityID: UUID) {
         deletePassword(for: identityID)
         deletePrivateKey(for: identityID)
+        deleteSecureEnclaveKeyRepresentation(for: identityID)
+    }
+
+    // MARK: - Known Hosts (Keychain-Backed Integrity)
+
+    static func saveKnownHosts(_ entries: [KnownHostEntry], accountSuffix: String? = nil) throws {
+        let data = try JSONEncoder().encode(entries)
+        let account = knownHostsAccount(suffix: accountSuffix)
+        try saveData(data, account: account)
+    }
+
+    static func loadKnownHosts(accountSuffix: String? = nil) -> [KnownHostEntry]? {
+        let account = knownHostsAccount(suffix: accountSuffix)
+        guard let data = loadData(account: account) else { return nil }
+        return try? JSONDecoder().decode([KnownHostEntry].self, from: data)
+    }
+
+    static func deleteKnownHosts(accountSuffix: String? = nil) {
+        deleteData(account: knownHostsAccount(suffix: accountSuffix))
+    }
+
+    private static func knownHostsAccount(suffix: String?) -> String {
+        if let suffix, !suffix.isEmpty {
+            return "known_hosts.v1.\(suffix)"
+        }
+        return "known_hosts.v1"
     }
 
     // MARK: - Low-level Keychain helpers

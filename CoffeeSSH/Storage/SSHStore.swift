@@ -1,12 +1,32 @@
 import CryptoKit
 import Foundation
+import NIOSSH
 import Observation
+import Security
 
 /// Persistent data store for connections, identities, snippets, known hosts, and settings.
-/// Stores non-secret metadata as JSON in Application Support; secrets stay in Keychain.
+/// Stores non-secret metadata as JSON in Application Support; secrets and trusted Known Hosts stay in Keychain.
 @MainActor
 @Observable
 final class SSHStore {
+    enum SecureEnclaveKeyError: LocalizedError {
+        case unavailable
+        case accessControlCreationFailed(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .unavailable:
+                return "Secure Enclave hardware keys are not available on this device (Simulators and non-Secure Enclave Macs do not support them)."
+            case .accessControlCreationFailed(let reason):
+                return "Could not configure Secure Enclave access control: \(reason)"
+            }
+        }
+    }
+
+    static var isSecureEnclaveAvailable: Bool {
+        SecureEnclave.isAvailable
+    }
+
     var connections: [SSHConnection] = []
     var identities: [SSHIdentity] = []
     var snippets: [SSHSnippet] = []
@@ -17,7 +37,8 @@ final class SSHStore {
         var connections: [SSHConnection]
         var identities: [SSHIdentity]
         var snippets: [SSHSnippet]
-        var knownHosts: [KnownHostEntry]
+        /// Legacy storage field; Known Hosts are migrated into Keychain and cleared from `store.json`.
+        var knownHosts: [KnownHostEntry]?
         var settings: AppSettings
     }
 
@@ -27,14 +48,28 @@ final class SSHStore {
     private static let storeFileName = "store.json"
 
     private let storageURL: URL
+    private let keychainAccountSuffix: String?
+    private let useKeychainForKnownHosts: Bool
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.temporaryDirectory
-        let directory = appSupport.appendingPathComponent(Self.storageDirectoryName, isDirectory: true)
-        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let newURL = directory.appendingPathComponent(Self.storeFileName)
-        self.storageURL = Self.migratedStoreURL(newURL: newURL, appSupport: appSupport)
+    init(
+        storageDirectory: URL? = nil,
+        keychainAccountSuffix: String? = nil,
+        useKeychainForKnownHosts: Bool = true
+    ) {
+        self.keychainAccountSuffix = keychainAccountSuffix
+        self.useKeychainForKnownHosts = useKeychainForKnownHosts
+
+        if let storageDirectory {
+            try? FileManager.default.createDirectory(at: storageDirectory, withIntermediateDirectories: true)
+            self.storageURL = storageDirectory.appendingPathComponent(Self.storeFileName)
+        } else {
+            let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+                ?? FileManager.default.temporaryDirectory
+            let directory = appSupport.appendingPathComponent(Self.storageDirectoryName, isDirectory: true)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            let newURL = directory.appendingPathComponent(Self.storeFileName)
+            self.storageURL = Self.migratedStoreURL(newURL: newURL, appSupport: appSupport)
+        }
         load()
     }
 
@@ -62,18 +97,52 @@ final class SSHStore {
     // MARK: - Persistence
 
     func load() {
+        let keychainHosts = useKeychainForKnownHosts
+            ? KeychainService.loadKnownHosts(accountSuffix: keychainAccountSuffix)
+            : nil
+
         guard let data = try? Data(contentsOf: storageURL),
               let snapshot = try? JSONDecoder().decode(PersistedSnapshot.self, from: data) else {
             seedDefaults()
+            self.knownHosts = keychainHosts ?? []
             save()
             return
         }
         self.connections = snapshot.connections
         self.identities = snapshot.identities
         self.snippets = snapshot.snippets
-        self.knownHosts = snapshot.knownHosts
         self.settings = snapshot.settings
+
+        let legacyFileHosts = snapshot.knownHosts ?? []
+        var needsSave = false
+
+        if useKeychainForKnownHosts {
+            if let keychainHosts {
+                // Merge any un-migrated legacy entries without overwriting Keychain-pinned hosts.
+                var merged = keychainHosts
+                for legacy in legacyFileHosts where !merged.contains(where: {
+                    $0.hostIdentifier.caseInsensitiveCompare(legacy.hostIdentifier) == .orderedSame
+                }) {
+                    merged.append(legacy)
+                }
+                self.knownHosts = merged
+                if !legacyFileHosts.isEmpty {
+                    needsSave = true
+                }
+            } else {
+                self.knownHosts = legacyFileHosts
+                if !legacyFileHosts.isEmpty {
+                    needsSave = true
+                }
+            }
+        } else {
+            self.knownHosts = legacyFileHosts
+        }
+
         if rebrandLegacyDemoHosts() {
+            needsSave = true
+        }
+        if needsSave {
             save()
         }
     }
@@ -90,17 +159,31 @@ final class SSHStore {
     }
 
     func save() {
+        var persistedInKeychain = false
+        if useKeychainForKnownHosts {
+            do {
+                try KeychainService.saveKnownHosts(knownHosts, accountSuffix: keychainAccountSuffix)
+                persistedInKeychain = true
+            } catch {
+                persistedInKeychain = false
+            }
+        }
+
         let snapshot = PersistedSnapshot(
             connections: connections,
             identities: identities,
             snippets: snippets,
-            knownHosts: knownHosts,
+            knownHosts: persistedInKeychain ? [] : knownHosts,
             settings: settings
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         if let data = try? encoder.encode(snapshot) {
+            #if os(iOS) || os(visionOS)
+            try? data.write(to: storageURL, options: [.atomic, .completeFileProtection])
+            #else
             try? data.write(to: storageURL, options: [.atomic])
+            #endif
         }
     }
 
@@ -195,9 +278,14 @@ final class SSHStore {
         )
     }
 
-    // MARK: - Identities & Ed25519 Key Generation
+    // MARK: - Identities & Key Generation (Ed25519 + Secure Enclave P-256)
 
-    func upsertIdentity(_ identity: SSHIdentity, password: String?, privateKeyData: Data?) throws {
+    func upsertIdentity(
+        _ identity: SSHIdentity,
+        password: String?,
+        privateKeyData: Data?,
+        secureEnclaveKeyData: Data? = nil
+    ) throws {
         if let password {
             if password.isEmpty {
                 KeychainService.deletePassword(for: identity.id)
@@ -206,8 +294,12 @@ final class SSHStore {
             }
         }
 
-        if let privateKeyData {
+        if let secureEnclaveKeyData {
+            try KeychainService.saveSecureEnclaveKeyRepresentation(secureEnclaveKeyData, for: identity.id)
+            KeychainService.deletePrivateKey(for: identity.id)
+        } else if let privateKeyData {
             try KeychainService.savePrivateKey(privateKeyData, for: identity.id)
+            KeychainService.deleteSecureEnclaveKeyRepresentation(for: identity.id)
         }
 
         if let index = identities.firstIndex(where: { $0.id == identity.id }) {
@@ -227,18 +319,44 @@ final class SSHStore {
         save()
     }
 
-    /// Generates a new Ed25519 SSH keypair using CryptoKit and formats its OpenSSH public key and SHA-256 fingerprint.
+    /// Generates a new Ed25519 SSH keypair using CryptoKit and formats its OpenSSH public key via Apple `NIOSSH`.
     func generateEd25519KeyPair(comment: String) -> (privateKeyRaw: Data, openSSHPublicKey: String, fingerprint: String) {
         let privateKey = Curve25519.Signing.PrivateKey()
-        let publicKeyRaw = privateKey.publicKey.rawRepresentation
-        let blob = SSHWireCodec.encodeEd25519PublicKeyBlob(publicKeyRaw)
-        let base64Blob = blob.base64EncodedString()
-        let cleanComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
-        let openSSH = cleanComment.isEmpty
-            ? "ssh-ed25519 \(base64Blob)"
-            : "ssh-ed25519 \(base64Blob) \(cleanComment)"
-        let fingerprint = SSHWireCodec.sha256Fingerprint(for: blob)
-        return (privateKey.rawRepresentation, openSSH, fingerprint)
+        let sshPublicKey = NIOSSHPrivateKey(ed25519Key: privateKey).publicKey
+        let formatted = SSHWireCodec.formatOpenSSHPublicKey(sshPublicKey, comment: comment)
+        return (privateKey.rawRepresentation, formatted.openSSH, formatted.fingerprint)
+    }
+
+    /// Generates a non-exportable NIST P-256 SSH signing key inside the device's Secure Enclave hardware.
+    /// Private key material never leaves the Secure Enclave; only an opaque hardware handle is stored in Keychain.
+    func generateSecureEnclaveP256KeyPair(
+        comment: String,
+        requireBiometrics: Bool
+    ) throws -> (dataRepresentation: Data, openSSHPublicKey: String, fingerprint: String) {
+        guard SecureEnclave.isAvailable else {
+            throw SecureEnclaveKeyError.unavailable
+        }
+
+        var flags: SecAccessControlCreateFlags = [.privateKeyUsage]
+        if requireBiometrics {
+            flags.insert(.userPresence)
+        }
+
+        var cfError: Unmanaged<CFError>?
+        guard let accessControl = SecAccessControlCreateWithFlags(
+            kCFAllocatorDefault,
+            kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+            flags,
+            &cfError
+        ) else {
+            let reason = cfError?.takeRetainedValue().localizedDescription ?? "Unknown Security framework error."
+            throw SecureEnclaveKeyError.accessControlCreationFailed(reason)
+        }
+
+        let enclaveKey = try SecureEnclave.P256.Signing.PrivateKey(accessControl: accessControl)
+        let sshPublicKey = NIOSSHPrivateKey(secureEnclaveP256Key: enclaveKey).publicKey
+        let formatted = SSHWireCodec.formatOpenSSHPublicKey(sshPublicKey, comment: comment)
+        return (enclaveKey.dataRepresentation, formatted.openSSH, formatted.fingerprint)
     }
 
     // MARK: - Snippets

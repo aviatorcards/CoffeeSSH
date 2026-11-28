@@ -341,14 +341,25 @@ private struct IdentitiesTabView: View {
                     List {
                         ForEach(store.identities) { identity in
                             HStack(spacing: 12) {
-                                Image(systemName: identity.authMethod.iconName)
+                                Image(systemName: identity.publicKeyOpenSSH != nil ? identity.effectiveKeyType.iconName : identity.authMethod.iconName)
                                     .font(.title3)
                                     .foregroundStyle(.teal)
                                     .frame(width: 30)
 
                                 VStack(alignment: .leading, spacing: 3) {
-                                    Text(identity.nickname)
-                                        .font(.headline)
+                                    HStack(spacing: 6) {
+                                        Text(identity.nickname)
+                                            .font(.headline)
+                                        if identity.publicKeyOpenSSH != nil && identity.effectiveKeyType == .secureEnclaveP256 {
+                                            Text(identity.keyRequiresBiometrics ? "HARDWARE • BIOMETRIC" : "HARDWARE")
+                                                .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 2)
+                                                .background(Color.teal.opacity(0.18))
+                                                .foregroundStyle(.teal)
+                                                .clipShape(Capsule())
+                                        }
+                                    }
                                     Text("\(identity.username) • \(identity.authMethod.displayName)")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -595,7 +606,28 @@ private struct SettingsTabView: View {
                     )
                 }
 
-                Section("Known Hosts (\(store.knownHosts.count))") {
+                Section {
+                    Toggle("Lock App with Face ID / Passcode", isOn: Binding(
+                        get: { store.settings.requireBiometricAppLock },
+                        set: { store.settings.requireBiometricAppLock = $0; store.save() }
+                    ))
+
+                    Toggle("Hide Screen in App Switcher", isOn: Binding(
+                        get: { store.settings.hideScreenInAppSwitcher },
+                        set: { store.settings.hideScreenInAppSwitcher = $0; store.save() }
+                    ))
+
+                    Toggle("Confirm Multi-Line Paste", isOn: Binding(
+                        get: { store.settings.confirmMultilinePaste },
+                        set: { store.settings.confirmMultilinePaste = $0; store.save() }
+                    ))
+                } header: {
+                    Text("Security & Privacy")
+                } footer: {
+                    Text("Terminal output copied to the clipboard is local-only and expires after 60 seconds. Bracketed Paste Mode is enforced when supported by the remote shell.")
+                }
+
+                Section {
                     if store.knownHosts.isEmpty {
                         Text("No trusted SSH host keys saved yet.")
                             .foregroundStyle(.secondary)
@@ -623,6 +655,10 @@ private struct SettingsTabView: View {
                             }
                         }
                     }
+                } header: {
+                    Text("Known Hosts (\(store.knownHosts.count))")
+                } footer: {
+                    Text("Trusted server fingerprints are stored in the device Keychain to protect against tampering.")
                 }
 
                 Section {
@@ -630,7 +666,7 @@ private struct SettingsTabView: View {
                         Label("Free Apple ID Compatible", systemImage: "checkmark.seal.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.green)
-                        Text("Built using only native Apple frameworks (Network, CryptoKit, Security Keychain, SwiftUI) with zero paid entitlements. Runs on Simulator, Mac, and your personal iPhone using a free Apple ID (7-day sideload). A paid Apple Developer account is only needed later for TestFlight/App Store, 1-year signing, or iCloud CloudSync.")
+                        Text("Powered by Apple SwiftNIO SSH, Network.framework, CryptoKit, Secure Enclave, LocalAuthentication, and Security Keychain with zero paid entitlements. Runs on Simulator, Mac, and your personal iPhone using a free Apple ID (7-day sideload). A paid Apple Developer account is only needed later for TestFlight/App Store, 1-year signing, or iCloud CloudSync.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }

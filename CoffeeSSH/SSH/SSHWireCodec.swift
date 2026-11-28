@@ -1,43 +1,8 @@
 import CryptoKit
 import Foundation
+import NIOSSH
 
-// MARK: - SSH Message Numbers (RFC 4250 - 4254, RFC 8308)
-
-nonisolated enum SSHMessageType: UInt8, Sendable {
-    case disconnect = 1
-    case ignore = 2
-    case unimplemented = 3
-    case debug = 4
-    case serviceRequest = 5
-    case serviceAccept = 6
-    case extInfo = 7
-    case kexInit = 20
-    case newKeys = 21
-    case kexECDHInit = 30
-    case kexECDHReply = 31
-    case userAuthRequest = 50
-    case userAuthFailure = 51
-    case userAuthSuccess = 52
-    case userAuthBanner = 53
-    case userAuthInfoRequest = 60
-    case userAuthInfoResponse = 61
-    case globalRequest = 80
-    case requestSuccess = 81
-    case requestFailure = 82
-    case channelOpen = 90
-    case channelOpenConfirmation = 91
-    case channelOpenFailure = 92
-    case channelWindowAdjust = 93
-    case channelData = 94
-    case channelExtendedData = 95
-    case channelEOF = 96
-    case channelClose = 97
-    case channelRequest = 98
-    case channelSuccess = 99
-    case channelFailure = 100
-}
-
-// MARK: - SSH Binary Buffer Writer
+// MARK: - Binary Buffer Writer (SFTP & OpenSSH Key Utilities)
 
 nonisolated struct SSHBufferWriter: Sendable {
     private(set) var data = Data()
@@ -67,45 +32,27 @@ nonisolated struct SSHBufferWriter: Sendable {
     mutating func writeString(_ string: String) {
         writeString(Data(string.utf8))
     }
-
-    mutating func writeNameList(_ names: [String]) {
-        writeString(names.joined(separator: ","))
-    }
-
-    /// Encodes a non-negative big-endian byte array as an SSH `mpint` (RFC 4251 §5).
-    mutating func writeUnsignedMPInt(_ unsignedBigEndian: Data) {
-        var trimmed = unsignedBigEndian
-        while let first = trimmed.first, first == 0 {
-            trimmed.removeFirst()
-        }
-        if trimmed.isEmpty {
-            writeUInt32(0)
-            return
-        }
-        if let first = trimmed.first, (first & 0x80) != 0 {
-            var padded = Data([0x00])
-            padded.append(trimmed)
-            writeString(padded)
-        } else {
-            writeString(trimmed)
-        }
-    }
 }
 
-// MARK: - SSH Binary Buffer Reader
+// MARK: - Binary Buffer Reader (SFTP & OpenSSH Key Utilities)
 
 nonisolated struct SSHBufferReader: Sendable {
     enum ReadError: LocalizedError {
         case unexpectedEOF
         case invalidUTF8
+        case lengthLimitExceeded
 
         var errorDescription: String? {
             switch self {
-            case .unexpectedEOF: return "Unexpected end of SSH packet."
-            case .invalidUTF8: return "Invalid UTF-8 string in SSH packet."
+            case .unexpectedEOF: return "Unexpected end of SSH/SFTP packet."
+            case .invalidUTF8: return "Invalid UTF-8 string in SSH/SFTP packet."
+            case .lengthLimitExceeded: return "Packet field exceeded maximum safe size."
             }
         }
     }
+
+    /// Maximum single length-prefixed field allowed (16 MiB) to guard against malformed length fields.
+    private static let maxFieldLength = 16 * 1024 * 1024
 
     private let data: Data
     private(set) var offset: Int = 0
@@ -138,7 +85,10 @@ nonisolated struct SSHBufferReader: Sendable {
     }
 
     mutating func readRawBytes(count: Int) throws -> Data {
-        guard count >= 0, offset + count <= data.count else {
+        guard count >= 0, count <= Self.maxFieldLength else {
+            throw ReadError.lengthLimitExceeded
+        }
+        guard count <= data.count - offset else {
             throw ReadError.unexpectedEOF
         }
         let start = data.startIndex + offset
@@ -159,26 +109,28 @@ nonisolated struct SSHBufferReader: Sendable {
         }
         return str
     }
-
-    mutating func readNameList() throws -> [String] {
-        let raw = try readString()
-        if raw.isEmpty { return [] }
-        return raw.split(separator: ",").map(String.init)
-    }
 }
 
-// MARK: - OpenSSH Key Blob & Fingerprint Utilities
+// MARK: - OpenSSH Public Key & Fingerprint Utilities (Backed by Apple NIOSSH & CryptoKit)
 
 nonisolated enum SSHWireCodec {
-    /// Encodes a 32-byte raw Ed25519 public key into the SSH wire blob format (`string "ssh-ed25519" || string key`).
-    static func encodeEd25519PublicKeyBlob(_ rawPublicKey: Data) -> Data {
-        var writer = SSHBufferWriter()
-        writer.writeString("ssh-ed25519")
-        writer.writeString(rawPublicKey)
-        return writer.data
+    /// Formats a `NIOSSHPublicKey` into its OpenSSH authorized_keys line and SHA-256 fingerprint.
+    static func formatOpenSSHPublicKey(
+        _ publicKey: NIOSSHPublicKey,
+        comment: String = ""
+    ) -> (openSSH: String, fingerprint: String, algorithm: String, rawBase64: String) {
+        let baseLine = String(openSSHPublicKey: publicKey)
+        let parts = baseLine.split(separator: " ", maxSplits: 2, omittingEmptySubsequences: true)
+        let algorithm = parts.first.map(String.init) ?? "unknown"
+        let rawBase64 = parts.count >= 2 ? String(parts[1]) : ""
+        let keyBlob = Data(base64Encoded: rawBase64) ?? Data()
+        let fingerprint = sha256Fingerprint(for: keyBlob)
+        let cleanComment = comment.trimmingCharacters(in: .whitespacesAndNewlines)
+        let openSSH = cleanComment.isEmpty ? baseLine : "\(baseLine) \(cleanComment)"
+        return (openSSH, fingerprint, algorithm, rawBase64)
     }
 
-    /// Computes OpenSSH-style `SHA256:...` fingerprint (unpadded base64 of SHA-256 digest of the host key blob).
+    /// Computes OpenSSH-style `SHA256:...` fingerprint (unpadded Base64 of SHA-256 digest of the key blob).
     static func sha256Fingerprint(for keyBlob: Data) -> String {
         let digest = SHA256.hash(data: keyBlob)
         let base64 = Data(digest).base64EncodedString()

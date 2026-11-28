@@ -227,12 +227,14 @@ final class TerminalSession: Identifiable {
         let identity = store.identity(for: connection)
         let savedPassword = identity.flatMap { KeychainService.loadPassword(for: $0.id) }
         let savedPrivateKey = identity.flatMap { KeychainService.loadPrivateKey(for: $0.id) }
+        let savedSecureEnclaveKey = identity.flatMap { KeychainService.loadSecureEnclaveKeyRepresentation(for: $0.id) }
         let authMethod = identity?.authMethod ?? .password
 
         let authConfig = SSHAuthConfiguration(
             username: effectiveUsername,
             password: savedPassword,
             ed25519PrivateKeyRaw: savedPrivateKey,
+            secureEnclaveP256KeyRepresentation: savedSecureEnclaveKey,
             preferredMethod: authMethod
         )
 
@@ -411,6 +413,36 @@ final class TerminalSession: Identifiable {
 
         let normalized = text.replacingOccurrences(of: "\n", with: "\r")
         sendRawBytes(Data(normalized.utf8))
+    }
+
+    /// Returns true if pasted clipboard text contains line breaks that could immediately execute
+    /// shell commands when pasted into an interactive terminal.
+    nonisolated static func containsMultilineOrControlExecution(_ text: String) -> Bool {
+        text.contains("\n") || text.contains("\r")
+    }
+
+    /// Encodes clipboard text for PTY transmission. When the remote shell/editor has enabled
+    /// DEC private mode 2004 (Bracketed Paste Mode), wraps the payload in `ESC [ 200 ~ ... ESC [ 201 ~`
+    /// and strips any embedded bracketed-paste delimiter sequences to prevent paste-breakout injection.
+    nonisolated static func encodePastePayload(_ text: String, bracketedPasteMode: Bool) -> Data {
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\r")
+            .replacingOccurrences(of: "\n", with: "\r")
+
+        guard bracketedPasteMode else {
+            return Data(normalized.utf8)
+        }
+
+        let sanitized = normalized
+            .replacingOccurrences(of: "\u{1B}[201~", with: "")
+            .replacingOccurrences(of: "\u{1B}[200~", with: "")
+        return Data("\u{1B}[200~\(sanitized)\u{1B}[201~".utf8)
+    }
+
+    func sendPastedText(_ text: String) {
+        guard !text.isEmpty else { return }
+        let payload = Self.encodePastePayload(text, bracketedPasteMode: emulator.bracketedPasteMode)
+        sendRawBytes(payload)
     }
 
     func sendBackspace() {

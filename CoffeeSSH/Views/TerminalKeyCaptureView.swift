@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 #if os(iOS) || os(visionOS)
 import UIKit
@@ -9,12 +10,39 @@ import AppKit
 // MARK: - Cross-Platform Clipboard & Haptics Helpers
 
 enum ClipboardHelper {
+    /// Standard clipboard copy for non-secret values such as OpenSSH public keys or fingerprints.
     static func copy(_ string: String) {
         #if os(iOS) || os(visionOS)
         UIPasteboard.general.string = string
         #elseif os(macOS)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(string, forType: .string)
+        #endif
+    }
+
+    /// Local-only, auto-expiring copy for sensitive terminal output so it does not sync over
+    /// Universal Clipboard / Handoff and clears automatically after `expirationSeconds`.
+    static func copySensitive(_ string: String, expirationSeconds: TimeInterval = 60) {
+        #if os(iOS) || os(visionOS)
+        let options: [UIPasteboard.OptionsKey: Any] = [
+            .localOnly: true,
+            .expirationDate: Date().addingTimeInterval(expirationSeconds)
+        ]
+        UIPasteboard.general.setItems([[UTType.plainText.identifier: string]], options: options)
+        #elseif os(macOS)
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        pasteboard.setString(string, forType: .string)
+        // Mark transient & concealed per nspasteboard.org convention so clipboard managers skip it.
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
+        pasteboard.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        let expectedChangeCount = pasteboard.changeCount
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(expirationSeconds))
+            if NSPasteboard.general.changeCount == expectedChangeCount {
+                NSPasteboard.general.clearContents()
+            }
+        }
         #endif
     }
 
@@ -50,6 +78,7 @@ enum HapticsHelper {
 struct TerminalKeyCaptureView: UIViewRepresentable {
     @Binding var isFocused: Bool
     var onText: (String) -> Void
+    var onPaste: ((String) -> Void)? = nil
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onSpecialKey: (TerminalSpecialKey) -> Void
@@ -191,6 +220,7 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
 struct TerminalKeyCaptureView: NSViewRepresentable {
     @Binding var isFocused: Bool
     var onText: (String) -> Void
+    var onPaste: ((String) -> Void)? = nil
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onSpecialKey: (TerminalSpecialKey) -> Void
@@ -199,6 +229,7 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
     func makeNSView(context: Context) -> TerminalKeyInputNSView {
         let view = TerminalKeyInputNSView()
         view.onText = onText
+        view.onPaste = onPaste
         view.onBackspace = onBackspace
         view.onReturn = onReturn
         view.onSpecialKey = onSpecialKey
@@ -208,6 +239,7 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
 
     func updateNSView(_ nsView: TerminalKeyInputNSView, context: Context) {
         nsView.onText = onText
+        nsView.onPaste = onPaste
         nsView.onBackspace = onBackspace
         nsView.onReturn = onReturn
         nsView.onSpecialKey = onSpecialKey
@@ -223,6 +255,7 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
 
 final class TerminalKeyInputNSView: NSView {
     var onText: ((String) -> Void)?
+    var onPaste: ((String) -> Void)?
     var onBackspace: (() -> Void)?
     var onReturn: (() -> Void)?
     var onSpecialKey: ((TerminalSpecialKey) -> Void)?
@@ -231,11 +264,15 @@ final class TerminalKeyInputNSView: NSView {
     override var acceptsFirstResponder: Bool { true }
 
     override func keyDown(with event: NSEvent) {
-        // Cmd+V paste support
+        // Cmd+V paste support (routed through safe paste / bracketed paste handler when supplied)
         if event.modifierFlags.contains(.command),
            event.charactersIgnoringModifiers?.lowercased() == "v" {
             if let pasted = ClipboardHelper.paste(), !pasted.isEmpty {
-                onText?(pasted)
+                if let onPaste {
+                    onPaste(pasted)
+                } else {
+                    onText?(pasted)
+                }
             }
             return
         }

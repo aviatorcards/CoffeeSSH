@@ -276,9 +276,15 @@ final class SFTPBrowserViewModel {
 
             let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("SFTPExports", isDirectory: true)
             try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-            let localURL = tempDir.appendingPathComponent(item.name)
+            let safeName = URL(fileURLWithPath: item.name).lastPathComponent
+            let exportFilename = (safeName.isEmpty || safeName == "." || safeName == "..") ? "download" : safeName
+            let localURL = tempDir.appendingPathComponent(exportFilename)
+            #if os(iOS) || os(visionOS)
+            try data.write(to: localURL, options: [.atomic, .completeFileProtection])
+            #else
             try data.write(to: localURL, options: [.atomic])
-            exportedFile = ExportedSFTPFile(filename: item.name, localURL: localURL)
+            #endif
+            exportedFile = ExportedSFTPFile(filename: exportFilename, localURL: localURL)
         } catch {
             activeTransfer = nil
             errorMessage = error.localizedDescription
@@ -379,12 +385,14 @@ final class SFTPBrowserViewModel {
         let identity = store.identity(for: connection)
         let savedPassword = identity.flatMap { KeychainService.loadPassword(for: $0.id) }
         let savedKey = identity.flatMap { KeychainService.loadPrivateKey(for: $0.id) }
+        let savedSecureEnclaveKey = identity.flatMap { KeychainService.loadSecureEnclaveKeyRepresentation(for: $0.id) }
         let authMethod = identity?.authMethod ?? .password
 
         let authConfig = SSHAuthConfiguration(
             username: effectiveUsername,
             password: savedPassword,
             ed25519PrivateKeyRaw: savedKey,
+            secureEnclaveP256KeyRepresentation: savedSecureEnclaveKey,
             preferredMethod: authMethod
         )
 
@@ -733,7 +741,7 @@ struct SFTPBrowserView: View {
                     }
                 }
             )) { prompt in
-                SFTPHostKeySheet(prompt: prompt)
+                HostKeyVerificationSheet(prompt: prompt)
                     .interactiveDismissDisabled()
             }
             .sheet(item: Binding(
@@ -1017,53 +1025,7 @@ private struct DownloadedFileActionSheet: View {
     }
 }
 
-// MARK: - Standalone SFTP Security Sheets
-
-private struct SFTPHostKeySheet: View {
-    let prompt: PendingHostKeyPrompt
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 16) {
-                Label(
-                    prompt.isMismatch ? "Host Key Changed!" : "Verify Server Host Key",
-                    systemImage: prompt.isMismatch ? "exclamationmark.shield.fill" : "checkmark.shield"
-                )
-                .font(.headline)
-                .foregroundStyle(prompt.isMismatch ? .red : .teal)
-
-                Text(prompt.challenge.hostIdentifier)
-                    .font(.subheadline.monospaced())
-                    .foregroundStyle(.secondary)
-
-                Text(prompt.challenge.fingerprintSHA256)
-                    .font(.system(.caption, design: .monospaced))
-                    .padding(10)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.secondary.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-
-                Spacer()
-
-                HStack(spacing: 12) {
-                    Button("Reject", role: .cancel) { prompt.resolve(false) }
-                        .frame(maxWidth: .infinity)
-                        .buttonStyle(.bordered)
-                    Button("Trust & Connect") { prompt.resolve(true) }
-                        .frame(maxWidth: .infinity)
-                        .buttonStyle(.borderedProminent)
-                        .tint(prompt.isMismatch ? .red : .accentColor)
-                }
-            }
-            .padding()
-            .navigationTitle("SFTP Security")
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-        }
-        .presentationDetents([.medium])
-    }
-}
+// MARK: - Standalone SFTP Auth Sheets
 
 private struct SFTPPasswordSheet: View {
     let prompt: PendingPasswordPrompt
