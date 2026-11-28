@@ -6,21 +6,25 @@ struct DashboardView: View {
 
     var body: some View {
         TabView {
-            Tab("Connections", systemImage: "server.rack") {
-                ConnectionsTabView(store: store, sessionManager: sessionManager)
-            }
+            ConnectionsTabView(store: store, sessionManager: sessionManager)
+                .tabItem {
+                    Label("Connections", systemImage: "server.rack")
+                }
 
-            Tab("Identities", systemImage: "key.fill") {
-                IdentitiesTabView(store: store)
-            }
+            IdentitiesTabView(store: store)
+                .tabItem {
+                    Label("Identities", systemImage: "key.fill")
+                }
 
-            Tab("Snippets", systemImage: "bolt.horizontal.fill") {
-                SnippetsTabView(store: store)
-            }
+            SnippetsTabView(store: store)
+                .tabItem {
+                    Label("Snippets", systemImage: "bolt.horizontal.fill")
+                }
 
-            Tab("Settings", systemImage: "gearshape.fill") {
-                SettingsTabView(store: store)
-            }
+            SettingsTabView(store: store)
+                .tabItem {
+                    Label("Settings", systemImage: "gearshape.fill")
+                }
         }
     }
 }
@@ -208,7 +212,7 @@ private struct ConnectionsTabView: View {
                 }
             }
             .searchable(text: $searchText, prompt: "Search hosts, users, or groups")
-            .navigationTitle("JuiceTerm SSH")
+            .navigationTitle("CoffeeSSH")
             .toolbar {
                 if !sessionManager.sessions.isEmpty {
                     ToolbarItem(placement: .cancellationAction) {
@@ -288,11 +292,6 @@ private struct ConnectionRow: View {
                 HStack(spacing: 8) {
                     if let identity {
                         Label(identity.nickname, systemImage: identity.authMethod.iconName)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    if !connection.portForwards.isEmpty {
-                        Label("\(connection.portForwards.count) tunnel\(connection.portForwards.count == 1 ? "" : "s")", systemImage: "arrow.left.arrow.right")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                     }

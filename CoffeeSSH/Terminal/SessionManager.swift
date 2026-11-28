@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 
-/// Manages multiple concurrent SSH/Demo terminal sessions (JuiceSSH multi-session switcher).
+/// Manages multiple concurrent SSH/Demo terminal sessions.
 @MainActor
 @Observable
 final class SessionManager {

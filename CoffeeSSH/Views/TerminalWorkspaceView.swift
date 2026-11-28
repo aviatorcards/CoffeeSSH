@@ -1,6 +1,10 @@
 import SwiftUI
 
-/// Full-screen JuiceSSH-style multi-session terminal workspace.
+#if os(iOS) || os(visionOS)
+import UIKit
+#endif
+
+/// Full-screen multi-session terminal workspace.
 struct TerminalWorkspaceView: View {
     @Bindable var store: SSHStore
     @Bindable var sessionManager: SessionManager
@@ -109,8 +113,8 @@ struct TerminalWorkspaceView: View {
                     composeCommandBar(for: session)
                 }
 
-                // Signature JuiceSSH 2-row hardware accessory keyboard bar
-                JuiceSSHKeyboardBar(
+                // Two-row hardware accessory keyboard bar
+                CoffeeSSHKeyboardBar(
                     session: session,
                     enableHaptics: store.settings.enableHaptics,
                     isKeyboardVisible: showComposeBar ? isComposeFocused : isKeyboardFocused,
@@ -500,7 +504,7 @@ struct TerminalWorkspaceView: View {
     }
 
     private func updateIdleTimer(active: Bool) {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         UIApplication.shared.isIdleTimerDisabled = active && store.settings.keepScreenAwake
         #endif
     }

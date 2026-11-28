@@ -173,7 +173,7 @@ struct IdentityEditorView: View {
 
     private func generateKey() {
         let userLabel = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let comment = userLabel.isEmpty ? "juiceterm-ios" : "\(userLabel)@juiceterm-ios"
+        let comment = userLabel.isEmpty ? "coffeessh" : "\(userLabel)@coffeessh"
         let generated = store.generateEd25519KeyPair(comment: comment)
         pendingNewPrivateKeyRaw = generated.privateKeyRaw
         publicKeyOpenSSH = generated.openSSHPublicKey

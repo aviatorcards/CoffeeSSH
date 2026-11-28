@@ -713,7 +713,7 @@ actor DemoSFTPBackend: SFTPBackend {
             "/home/admin/.ssh": Node(isDirectory: true, content: Data(), permissions: 0o040700, modifiedAt: now),
             "/home/admin/.ssh/authorized_keys": Node(
                 isDirectory: false,
-                content: Data("# Add your JuiceTerm Ed25519 public key here\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyExampleOnly admin@juiceterm-ios\n".utf8),
+                content: Data("# Add your CoffeeSSH Ed25519 public key here\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDemoKeyExampleOnly admin@coffeessh\n".utf8),
                 permissions: 0o100600,
                 modifiedAt: now.addingTimeInterval(-86_400 * 3)
             ),
@@ -757,7 +757,7 @@ actor DemoSFTPBackend: SFTPBackend {
                 content: Data("""
                 server {
                     listen 443 ssl http2;
-                    server_name demo.juiceterm.local;
+                    server_name demo.coffeessh.local;
 
                     location / {
                         proxy_pass http://api:8080;

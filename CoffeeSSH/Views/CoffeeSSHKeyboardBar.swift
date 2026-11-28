@@ -1,9 +1,9 @@
 import SwiftUI
 
-/// JuiceSSH-inspired 2-row hardware-style extended terminal accessory keyboard bar.
+/// Two-row hardware-style extended terminal accessory keyboard bar.
 /// Row 1: Esc | / | | | \ | Home | ↑ | End | PgUp | Fn  (switches to F1–F10 when Fn is active)
 /// Row 2: Tab | Ctrl | Alt | ← | ↓ | → | PgDn | [Hide Keyboard]
-struct JuiceSSHKeyboardBar: View {
+struct CoffeeSSHKeyboardBar: View {
     @Bindable var session: TerminalSession
     let enableHaptics: Bool
     let isKeyboardVisible: Bool

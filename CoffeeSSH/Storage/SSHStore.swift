@@ -21,15 +21,42 @@ final class SSHStore {
         var settings: AppSettings
     }
 
+    private static let storageDirectoryName = "CoffeeSSH"
+    /// Previous Application Support folder. Copied once so existing hosts and identities are kept.
+    private static let legacyStorageDirectoryName = "JuiceTermSSH"
+    private static let storeFileName = "store.json"
+
     private let storageURL: URL
 
     init() {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = appSupport.appendingPathComponent("JuiceTermSSH", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        self.storageURL = dir.appendingPathComponent("store.json")
+        let directory = appSupport.appendingPathComponent(Self.storageDirectoryName, isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let newURL = directory.appendingPathComponent(Self.storeFileName)
+        self.storageURL = Self.migratedStoreURL(newURL: newURL, appSupport: appSupport)
         load()
+    }
+
+    /// Prefer `CoffeeSSH/store.json`. If only the old `JuiceTermSSH` file exists, copy it.
+    /// A failed copy keeps reading the old file so the next launch does not seed over saved hosts.
+    private static func migratedStoreURL(newURL: URL, appSupport: URL) -> URL {
+        let fileManager = FileManager.default
+        if fileManager.fileExists(atPath: newURL.path) {
+            return newURL
+        }
+        let legacyURL = appSupport
+            .appendingPathComponent(legacyStorageDirectoryName, isDirectory: true)
+            .appendingPathComponent(storeFileName)
+        guard fileManager.fileExists(atPath: legacyURL.path) else {
+            return newURL
+        }
+        do {
+            try fileManager.copyItem(at: legacyURL, to: newURL)
+            return newURL
+        } catch {
+            return legacyURL
+        }
     }
 
     // MARK: - Persistence
@@ -258,7 +285,7 @@ final class SSHStore {
     private func seedDefaults() {
         let demoConnection = SSHConnection(
             name: "Interactive Demo Sandbox",
-            host: "demo.juiceterm.local",
+            host: "demo.coffeessh.local",
             port: 22,
             username: "admin",
             groupName: "Sandbox",
@@ -284,10 +311,7 @@ final class SSHStore {
             username: "ubuntu",
             groupName: "Servers",
             badgeColor: .orange,
-            portForwards: [
-                PortForwardRule(name: "Admin Dashboard", direction: .local, sourcePort: 8080, destinationHost: "127.0.0.1", destinationPort: 80)
-            ],
-            notes: "Sample Linux server with a Local Port Forward preset."
+            notes: "Sample Linux server — edit with your real IP/hostname and credentials."
         )
 
         connections = [demoConnection, piSample, prodSample]

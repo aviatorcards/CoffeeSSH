@@ -1,6 +1,6 @@
 import SwiftUI
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 import UIKit
 #elseif os(macOS)
 import AppKit
@@ -10,7 +10,7 @@ import AppKit
 
 enum ClipboardHelper {
     static func copy(_ string: String) {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         UIPasteboard.general.string = string
         #elseif os(macOS)
         NSPasteboard.general.clearContents()
@@ -19,7 +19,7 @@ enum ClipboardHelper {
     }
 
     static func paste() -> String? {
-        #if os(iOS)
+        #if os(iOS) || os(visionOS)
         return UIPasteboard.general.string
         #elseif os(macOS)
         return NSPasteboard.general.string(forType: .string)
@@ -42,7 +42,7 @@ enum HapticsHelper {
 
 // MARK: - Platform-Native Direct Terminal Key Input Bridge
 
-#if os(iOS)
+#if os(iOS) || os(visionOS)
 
 /// Invisible `UIKeyInput` view that captures every software & hardware keystroke directly
 /// for real-time SSH PTY interaction (including Backspace, Return, Tab, Escape, Arrows, and Ctrl+key)

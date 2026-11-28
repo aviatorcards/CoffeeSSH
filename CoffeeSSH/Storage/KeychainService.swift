@@ -5,7 +5,9 @@ import Security
 /// Uses the app's private Keychain container (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`),
 /// requiring no paid Apple Developer account or Keychain Sharing entitlements.
 struct KeychainService: Sendable {
-    private static let serviceName = "com.juiceterm.ssh.credentials"
+    private static let serviceName = "com.coffeessh.ssh.credentials"
+    /// Previous service name. Secrets are copied forward on first read so existing installs keep their keys.
+    private static let legacyServiceName = "com.juiceterm.ssh.credentials"
 
     enum KeychainError: LocalizedError {
         case unexpectedStatus(OSStatus)
@@ -85,9 +87,31 @@ struct KeychainService: Sendable {
     }
 
     private static func loadData(account: String) -> Data? {
+        if let current = copyMatching(service: serviceName, account: account) {
+            return current
+        }
+        guard let legacy = copyMatching(service: legacyServiceName, account: account) else {
+            return nil
+        }
+        // One-time copy into the CoffeeSSH service. Leave the old item if the copy fails.
+        do {
+            try saveData(legacy, account: account)
+            deleteMatching(service: legacyServiceName, account: account)
+        } catch {
+            return legacy
+        }
+        return legacy
+    }
+
+    private static func deleteData(account: String) {
+        deleteMatching(service: serviceName, account: account)
+        deleteMatching(service: legacyServiceName, account: account)
+    }
+
+    private static func copyMatching(service: String, account: String) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne
@@ -101,10 +125,10 @@ struct KeychainService: Sendable {
         return data
     }
 
-    private static func deleteData(account: String) {
+    private static func deleteMatching(service: String, account: String) {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
+            kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
         SecItemDelete(query as CFDictionary)
