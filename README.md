@@ -63,9 +63,9 @@ CoffeeSSH/
     ├── DashboardView.swift           # Main tabs: Connections, Identities, Snippets, Settings
     ├── TerminalWorkspaceView.swift   # Full-screen multi-session terminal canvas & controls
     ├── TerminalKeyCaptureView.swift  # Native UIKit/AppKit zero-lag keyboard input bridge
-    ├── JuiceSSHKeyboardBar.swift     # Two-row extended accessory keyboard bar
+    ├── CoffeeSSHKeyboardBar.swift    # Two-row extended accessory keyboard bar
     ├── SFTPBrowserView.swift         # Remote SFTP file browser, transfers, and text editor
-    ├── ConnectionEditorView.swift    # Create/edit host profiles, themes, startup commands, and tunnel rules
+    ├── ConnectionEditorView.swift    # Create/edit host profiles, themes, and startup commands
     ├── IdentityEditorView.swift      # Manage credentials, generate/import Ed25519 keys
     ├── ImportSSHKeySheet.swift       # Import & decrypt OpenSSH private keys from Files or clipboard
     └── SnippetEditorView.swift       # Create/edit reusable shell command snippets
@@ -76,8 +76,9 @@ CoffeeSSH/
 ## Getting Started
 
 ### Requirements
-- **Xcode** with Swift 5+ and Apple SDKs (supports iOS, iPadOS, macOS, and visionOS targets).
-- **No external dependencies** — CoffeeSSH uses only Apple system frameworks (`SwiftUI`, `Observation`, `Network`, `CryptoKit`, `Security`, `CommonCrypto`, `UniformTypeIdentifiers`, `UIKit`/`AppKit`).
+- **Xcode 27.** The project file is the JSON `CoffeeSSH.xcodeproj/project.xcproj` format (`last-upgrade` 27.0), not a classic `project.pbxproj`. Opening it requires Xcode 27. The app's deployment targets are lower than that, but an older Xcode still cannot open this project.
+- **Minimum OS:** iOS 17.0, iPadOS 17.0, macOS 14.0, and visionOS 1.0. That floor matches the Observation framework (`@Observable`) and the SwiftUI APIs the UI uses.
+- **No external dependencies** — CoffeeSSH uses only Apple system frameworks (`SwiftUI`, `Observation`, `Network`, `CryptoKit`, `Security`, `CommonCrypto`, `UniformTypeIdentifiers`, `UIKit`/`AppKit`). The target's Swift language mode is Swift 5.
 
 ### Build & Run
 1. Open `CoffeeSSH.xcodeproj` in Xcode.
@@ -92,5 +93,13 @@ CoffeeSSH/
 ## Current Limitations
 
 - **Client Public Key Algorithms**: Client authentication currently supports **Ed25519** keys (`ssh-keygen -t ed25519`). RSA and ECDSA keys are supported for *server host key* verification, not client authentication.
-- **Cipher Suite**: Transport encryption negotiates OpenSSH AES-GCM (`aes256-gcm@openssh.com` / `aes128-gcm@openssh.com`), which is enabled by default on modern OpenSSH servers.
-- **Port Forwarding**: Local (`-L`), Remote (`-R`), and Dynamic SOCKS5 (`-D`) forwarding rules can be configured and saved per connection profile, but active TCP tunnel forwarding is not yet implemented in `SSHClient`.
+- **Cipher Suite**: Transport encryption negotiates OpenSSH AES-GCM (`aes256-gcm@openssh.com` / `aes128-gcm@openssh.com`), which is enabled by default on modern OpenSSH servers. The SSH transport does not offer `chacha20-poly1305` or AES-CTR.
+- **No mid-session rekey**: Key exchange runs once at connect. A server that rekeys later is not handled.
+- **Port Forwarding**: Not available. The connection editor does not offer local (`-L`), remote (`-R`), or SOCKS (`-D`) rules, and `SSHClient` does not open tunnels.
+- **Unaudited cryptography**: The SSH protocol and crypto are a hand-written implementation and have not been independently audited. Treat CoffeeSSH as a hobby client, and do not trust it with important servers.
+
+---
+
+## License
+
+CoffeeSSH is free software licensed under the GNU General Public License v3.0. See [LICENSE](LICENSE).

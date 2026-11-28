@@ -1,7 +1,7 @@
 import Foundation
 
 /// Interactive local ANSI/VT100 shell simulator for trying out the terminal UI, color themes,
-/// JuiceSSH accessory keyboard bar, Tab completion, Ctrl+C, history navigation, and snippets
+/// the accessory keyboard bar, Tab completion, Ctrl+C, history navigation, and snippets
 /// without needing an external SSH host.
 @MainActor
 final class DemoShellSession {
@@ -32,7 +32,7 @@ final class DemoShellSession {
     func start() {
         let banner = """
         \u{1B}[1;36m╔══════════════════════════════════════════════════════╗\u{1B}[0m
-        \u{1B}[1;36m║\u{1B}[0m  \u{1B}[1;32mJuiceTerm iOS\u{1B}[0m \u{1B}[2m— Interactive Demo Sandbox Shell\u{1B}[0m     \u{1B}[1;36m║\u{1B}[0m
+        \u{1B}[1;36m║\u{1B}[0m  \u{1B}[1;32mCoffeeSSH\u{1B}[0m \u{1B}[2m— Interactive Demo Sandbox Shell\u{1B}[0m         \u{1B}[1;36m║\u{1B}[0m
         \u{1B}[1;36m╚══════════════════════════════════════════════════════╝\u{1B}[0m
         \u{1B}[32m●\u{1B}[0m Connected to \u{1B}[1m\(hostname)\u{1B}[0m (Ubuntu 24.04.1 LTS x86_64)
         \u{1B}[2mType \u{1B}[0;33mhelp\u{1B}[0;2m, \u{1B}[0;33mneofetch\u{1B}[0;2m, \u{1B}[0;33mcolors\u{1B}[0;2m, or tap a snippet above.\u{1B}[0m\r\n
@@ -305,7 +305,7 @@ final class DemoShellSession {
             \u{1B}[1;36m ,$$P'              `$$$.     \u{1B}[1;36mKernel\u{1B}[0m: 6.8.0-49-generic
             \u{1B}[1;36m',$$P       ,ggs.     `$$b:   \u{1B}[1;36mUptime\u{1B}[0m: 45 days, 14 hours
             \u{1B}[1;36m`d$$'     ,$P"'   .    $$$    \u{1B}[1;36mShell\u{1B}[0m: bash 5.2.21
-            \u{1B}[1;36m $$P      d$'     ,    $$P    \u{1B}[1;36mTerminal\u{1B}[0m: JuiceTerm iOS (xterm-256color)
+            \u{1B}[1;36m $$P      d$'     ,    $$P    \u{1B}[1;36mTerminal\u{1B}[0m: CoffeeSSH (xterm-256color)
             \u{1B}[1;36m $$:      $$.   -    ,d$$'    \u{1B}[1;36mCipher\u{1B}[0m: curve25519-sha256 / aes256-gcm
             \u{1B}[1;36m $$;      Y$b._   _,d$P'      \u{1B}[1;36mMemory\u{1B}[0m: 1945MiB / 7987MiB\r\n
             """)

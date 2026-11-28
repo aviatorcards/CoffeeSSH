@@ -111,7 +111,7 @@ final class TerminalSession: Identifiable {
     var theme: TerminalTheme
     var fontSize: CGFloat
 
-    // Sticky JuiceSSH modifier states
+    // Sticky accessory-keyboard modifier states
     var isCtrlActive: Bool = false
     var isAltActive: Bool = false
     var isFnActive: Bool = false
@@ -377,7 +377,7 @@ final class TerminalSession: Identifiable {
         }
     }
 
-    // MARK: - Input Handling (PTY Direct Typing + JuiceSSH Accessory Bar)
+    // MARK: - Input Handling (PTY Direct Typing + Accessory Bar)
 
     func sendTextInput(_ text: String) {
         guard !text.isEmpty else { return }

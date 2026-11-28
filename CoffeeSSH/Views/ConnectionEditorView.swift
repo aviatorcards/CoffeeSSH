@@ -18,8 +18,6 @@ struct ConnectionEditorView: View {
     @State private var portForwards: [PortForwardRule]
     @State private var notes: String
 
-    @State private var showAddPortForward = false
-
     init(store: SSHStore, connection: SSHConnection? = nil) {
         self.store = store
         self.existingConnection = connection
@@ -118,41 +116,6 @@ struct ConnectionEditorView: View {
                     Text("Startup Command")
                 }
 
-                Section {
-                    if portForwards.isEmpty {
-                        Text("No port forward presets configured.")
-                            .foregroundStyle(.secondary)
-                            .font(.subheadline)
-                    } else {
-                        ForEach(portForwards) { rule in
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack {
-                                    Text(rule.name)
-                                        .font(.subheadline.weight(.medium))
-                                    Spacer()
-                                    Text(rule.direction.shortLabel)
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                }
-                                Text(rule.summary)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                        .onDelete { offsets in
-                            portForwards.remove(atOffsets: offsets)
-                        }
-                    }
-
-                    Button {
-                        showAddPortForward = true
-                    } label: {
-                        Label("Add Port Forward Preset", systemImage: "plus.circle")
-                    }
-                } header: {
-                    Text("Port Forwards")
-                }
-
                 Section("Notes") {
                     TextField("Server notes...", text: $notes, axis: .vertical)
                         .lineLimit(3...6)
@@ -172,11 +135,6 @@ struct ConnectionEditorView: View {
                         dismiss()
                     }
                     .disabled(!canSave)
-                }
-            }
-            .sheet(isPresented: $showAddPortForward) {
-                PortForwardEditorSheet { rule in
-                    portForwards.append(rule)
                 }
             }
         }
@@ -209,7 +167,9 @@ struct ConnectionEditorView: View {
     }
 }
 
-private struct PortForwardEditorSheet: View {
+/// Kept for when `SSHClient` grows local, remote, and SOCKS forwarding. Not presented:
+/// the connection form hides it so the app does not offer a tunnel feature it cannot open.
+struct PortForwardEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
     let onSave: (PortForwardRule) -> Void
 

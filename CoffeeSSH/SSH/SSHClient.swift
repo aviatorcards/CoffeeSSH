@@ -79,7 +79,7 @@ nonisolated enum SSHClientError: LocalizedError {
 /// Ed25519 / ECDSA-P256 / RSA-SHA2 host key verification, Ed25519 public key auth, password auth,
 /// keyboard-interactive auth, PTY allocation (`xterm-256color`), and dynamic window resize (`SIGWINCH`).
 actor SSHClient {
-    private static let clientVersionString = "SSH-2.0-JuiceTerm_1.0"
+    private static let clientVersionString = "SSH-2.0-CoffeeSSH_1.0"
     private static let supportedKexAlgorithms = [
         "curve25519-sha256",
         "curve25519-sha256@libssh.org"
@@ -106,7 +106,7 @@ actor SSHClient {
     private let callbacks: SSHClientCallbacks
 
     private var connection: NWConnection?
-    private let networkQueue = DispatchQueue(label: "com.juiceterm.ssh.network")
+    private let networkQueue = DispatchQueue(label: "com.coffeessh.ssh.network")
 
     // Buffered TCP read state
     private var readBuffer = Data()
