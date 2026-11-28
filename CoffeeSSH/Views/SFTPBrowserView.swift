@@ -68,11 +68,11 @@ final class SFTPBrowserViewModel {
     // Security / Auth prompts (used when connecting standalone from Connections list)
     var pendingHostKeyPrompt: PendingHostKeyPrompt?
     var pendingPasswordPrompt: PendingPasswordPrompt?
-    var pendingInteractivePrompt: PendingInteractivePrompt?
 
     private let store: SSHStore
     private let existingSSHClient: SSHClient?
     private var backend: (any SFTPBackend)?
+    private var connectingClient: SSHClient?
     private var isStarted = false
 
     init(connection: SSHConnection, store: SSHStore, existingSSHClient: SSHClient? = nil) {
@@ -163,6 +163,17 @@ final class SFTPBrowserViewModel {
     }
 
     func close() async {
+        let hostPrompt = pendingHostKeyPrompt
+        let passwordPrompt = pendingPasswordPrompt
+        pendingHostKeyPrompt = nil
+        pendingPasswordPrompt = nil
+        hostPrompt?.resolve(false)
+        passwordPrompt?.resolve(nil)
+
+        if let connectingClient {
+            self.connectingClient = nil
+            await connectingClient.disconnect(reason: "Cancelled")
+        }
         if let backend {
             self.backend = nil
             await backend.close()
@@ -387,12 +398,15 @@ final class SFTPBrowserViewModel {
         let savedKey = identity.flatMap { KeychainService.loadPrivateKey(for: $0.id) }
         let savedSecureEnclaveKey = identity.flatMap { KeychainService.loadSecureEnclaveKeyRepresentation(for: $0.id) }
         let authMethod = identity?.authMethod ?? .password
+        let secureEnclaveRequiresPresence = identity?.effectiveKeyType == .secureEnclaveP256
+            && identity?.keyRequiresBiometrics == true
 
         let authConfig = SSHAuthConfiguration(
             username: effectiveUsername,
             password: savedPassword,
             ed25519PrivateKeyRaw: savedKey,
             secureEnclaveP256KeyRepresentation: savedSecureEnclaveKey,
+            secureEnclaveRequiresUserPresence: secureEnclaveRequiresPresence,
             preferredMethod: authMethod
         )
 
@@ -402,13 +416,10 @@ final class SFTPBrowserViewModel {
             },
             onOutput: { _ in },
             onVerifyHostKey: { [weak self] challenge in
-                await self?.verifyHostKey(challenge) ?? false
+                await self?.verifyHostKey(challenge) ?? .reject
             },
             onRequestPassword: { [weak self] username, host in
                 await self?.requestPassword(username: username, host: host)
-            },
-            onKeyboardInteractive: { [weak self] challenge in
-                await self?.requestInteractiveAuth(challenge)
             },
             onDisconnect: { _ in }
         )
@@ -420,7 +431,18 @@ final class SFTPBrowserViewModel {
             terminalType: store.settings.terminalType,
             callbacks: callbacks
         )
-        try await client.connectTransportOnly(auth: authConfig, keepAliveSeconds: store.settings.keepAliveIntervalSeconds)
+        connectingClient = client
+        do {
+            try await client.connectTransportOnly(auth: authConfig, keepAliveSeconds: store.settings.keepAliveIntervalSeconds)
+        } catch {
+            if connectingClient === client {
+                connectingClient = nil
+            }
+            throw error
+        }
+        if connectingClient === client {
+            connectingClient = nil
+        }
         store.markConnected(connection.id)
         return client
     }
@@ -429,14 +451,10 @@ final class SFTPBrowserViewModel {
         statusMessage = status
     }
 
-    private func verifyHostKey(_ challenge: SSHHostKeyChallenge) async -> Bool {
-        switch store.verifyKnownHost(hostIdentifier: challenge.hostIdentifier, rawPublicKeyBase64: challenge.rawPublicKeyBase64) {
-        case .trusted:
-            return true
-        case .unknownHost:
-            return await presentHostKeyPrompt(challenge: challenge, mismatchExpected: nil)
-        case .keyMismatch(let expected):
-            return await presentHostKeyPrompt(challenge: challenge, mismatchExpected: expected)
+    private func verifyHostKey(_ challenge: SSHHostKeyChallenge) async -> SSHHostKeyVerdict {
+        await store.evaluateHostKey(challenge) { [weak self] challenge, mismatchExpected in
+            guard let self else { return false }
+            return await self.presentHostKeyPrompt(challenge: challenge, mismatchExpected: mismatchExpected)
         }
     }
 
@@ -446,19 +464,7 @@ final class SFTPBrowserViewModel {
                 challenge: challenge,
                 mismatchExpectedFingerprint: mismatchExpected
             ) { [weak self] accepted in
-                guard let self else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                self.pendingHostKeyPrompt = nil
-                if accepted {
-                    self.store.trustHostKey(
-                        hostIdentifier: challenge.hostIdentifier,
-                        algorithm: challenge.algorithm,
-                        fingerprintSHA256: challenge.fingerprintSHA256,
-                        rawPublicKeyBase64: challenge.rawPublicKeyBase64
-                    )
-                }
+                self?.pendingHostKeyPrompt = nil
                 continuation.resume(returning: accepted)
             }
         }
@@ -469,15 +475,6 @@ final class SFTPBrowserViewModel {
             pendingPasswordPrompt = PendingPasswordPrompt(username: username, host: host) { [weak self] password in
                 self?.pendingPasswordPrompt = nil
                 continuation.resume(returning: password)
-            }
-        }
-    }
-
-    private func requestInteractiveAuth(_ challenge: SSHInteractiveChallenge) async -> [String]? {
-        await withCheckedContinuation { continuation in
-            pendingInteractivePrompt = PendingInteractivePrompt(challenge: challenge) { [weak self] answers in
-                self?.pendingInteractivePrompt = nil
-                continuation.resume(returning: answers)
             }
         }
     }
@@ -755,17 +752,6 @@ struct SFTPBrowserView: View {
                 SFTPPasswordSheet(prompt: prompt)
                     .interactiveDismissDisabled()
             }
-            .sheet(item: Binding(
-                get: { viewModel.pendingInteractivePrompt },
-                set: { newValue in
-                    if newValue == nil, let pending = viewModel.pendingInteractivePrompt {
-                        pending.resolve(nil)
-                    }
-                }
-            )) { prompt in
-                SFTPInteractiveSheet(prompt: prompt)
-                    .interactiveDismissDisabled()
-            }
             .alert("New Folder", isPresented: $showNewFolderAlert) {
                 TextField("Folder name", text: $newFolderName)
                     .autocorrectionDisabled()
@@ -782,37 +768,38 @@ struct SFTPBrowserView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             }
-            .alert("Rename Item", isPresented: Binding(
-                get: { renamingItem != nil },
-                set: { if !$0 { renamingItem = nil } }
-            )) {
+            .alert(
+                "Rename Item",
+                isPresented: Binding(
+                    get: { renamingItem != nil },
+                    set: { if !$0 { renamingItem = nil } }
+                ),
+                presenting: renamingItem
+            ) { target in
                 TextField("New name", text: $renameText)
                     .autocorrectionDisabled()
                 Button("Rename") {
-                    if let target = renamingItem {
-                        renamingItem = nil
-                        Task { await viewModel.renameItem(target, to: renameText) }
-                    }
+                    Task { await viewModel.renameItem(target, to: renameText) }
                 }
-                Button("Cancel", role: .cancel) { renamingItem = nil }
+                Button("Cancel", role: .cancel) {}
+            } message: { target in
+                Text("Rename \(target.name).")
             }
             .confirmationDialog(
-                "Delete \(deletingItem?.name ?? "item")?",
+                "Delete this item?",
                 isPresented: Binding(
                     get: { deletingItem != nil },
                     set: { if !$0 { deletingItem = nil } }
                 ),
-                titleVisibility: .visible
-            ) {
-                Button("Delete Permanently", role: .destructive) {
-                    if let target = deletingItem {
-                        deletingItem = nil
-                        Task { await viewModel.deleteItem(target) }
-                    }
+                titleVisibility: .visible,
+                presenting: deletingItem
+            ) { target in
+                Button("Delete \(target.name) Permanently", role: .destructive) {
+                    Task { await viewModel.deleteItem(target) }
                 }
-                Button("Cancel", role: .cancel) { deletingItem = nil }
-            } message: {
-                Text("This permanently deletes \(deletingItem?.fullPath ?? "") on the remote server.")
+                Button("Cancel", role: .cancel) {}
+            } message: { target in
+                Text("This permanently deletes \(target.fullPath) on the remote server.")
             }
         }
     }
@@ -1052,53 +1039,6 @@ private struct SFTPPasswordSheet: View {
                     Button("Connect") { prompt.resolve(password) }
                         .disabled(password.isEmpty)
                 }
-            }
-        }
-        .presentationDetents([.medium])
-    }
-}
-
-private struct SFTPInteractiveSheet: View {
-    let prompt: PendingInteractivePrompt
-    @State private var answers: [String] = []
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if !prompt.challenge.instruction.isEmpty {
-                    Section { Text(prompt.challenge.instruction) }
-                }
-                Section("Prompts") {
-                    ForEach(Array(prompt.challenge.prompts.enumerated()), id: \.element.id) { index, item in
-                        let binding = Binding<String>(
-                            get: { index < answers.count ? answers[index] : "" },
-                            set: { newVal in
-                                while answers.count <= index { answers.append("") }
-                                answers[index] = newVal
-                            }
-                        )
-                        if item.echo {
-                            TextField(item.prompt, text: binding).autocorrectionDisabled()
-                        } else {
-                            SecureField(item.prompt, text: binding)
-                        }
-                    }
-                }
-            }
-            .navigationTitle(prompt.challenge.title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { prompt.resolve(nil) }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Submit") { prompt.resolve(answers) }
-                }
-            }
-            .onAppear {
-                answers = Array(repeating: "", count: prompt.challenge.prompts.count)
             }
         }
         .presentationDetents([.medium])

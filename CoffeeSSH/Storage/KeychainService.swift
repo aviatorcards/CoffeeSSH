@@ -3,8 +3,9 @@ import Security
 
 /// Lightweight Keychain wrapper for storing SSH passwords, Ed25519 private keys,
 /// Secure Enclave P-256 key representations, and integrity-protected Known Hosts entries.
-/// Uses the app's private Keychain container (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`),
-/// requiring no paid Apple Developer account or Keychain Sharing entitlements.
+/// Uses the data-protection keychain (`kSecUseDataProtectionKeychain`) with
+/// `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, so macOS honors ThisDeviceOnly.
+/// Requires no paid Apple Developer account or Keychain Sharing entitlements.
 struct KeychainService: Sendable {
     private static let serviceName = "com.coffeessh.ssh.credentials"
     /// Previous service name. Secrets are copied forward on first read so existing installs keep their keys.
@@ -81,10 +82,28 @@ struct KeychainService: Sendable {
         try saveData(data, account: account)
     }
 
-    static func loadKnownHosts(accountSuffix: String? = nil) -> [KnownHostEntry]? {
+    /// Distinguishes a missing known-hosts item from a Keychain or decode failure.
+    /// Callers must not treat `.failed` as an empty pin list.
+    enum KnownHostsLoadResult: Sendable {
+        case notFound
+        case loaded([KnownHostEntry])
+        case failed(String)
+    }
+
+    static func loadKnownHosts(accountSuffix: String? = nil) -> KnownHostsLoadResult {
         let account = knownHostsAccount(suffix: accountSuffix)
-        guard let data = loadData(account: account) else { return nil }
-        return try? JSONDecoder().decode([KnownHostEntry].self, from: data)
+        switch fetchAccountData(account: account) {
+        case .notFound:
+            return .notFound
+        case .failed(let status):
+            return .failed("Keychain error (OSStatus \(status)).")
+        case .found(let data):
+            do {
+                return .loaded(try JSONDecoder().decode([KnownHostEntry].self, from: data))
+            } catch {
+                return .failed("Known hosts in the Keychain could not be decoded.")
+            }
+        }
     }
 
     static func deleteKnownHosts(accountSuffix: String? = nil) {
@@ -101,11 +120,7 @@ struct KeychainService: Sendable {
     // MARK: - Low-level Keychain helpers
 
     private static func saveData(_ data: Data, account: String) throws {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account
-        ]
+        let query = itemQuery(service: serviceName, account: account, dataProtection: true)
 
         let attributes: [String: Any] = [
             kSecValueData as String: data,
@@ -127,50 +142,98 @@ struct KeychainService: Sendable {
     }
 
     private static func loadData(account: String) -> Data? {
-        if let current = copyMatching(service: serviceName, account: account) {
-            return current
+        if case .found(let data) = fetchAccountData(account: account) {
+            return data
         }
-        guard let legacy = copyMatching(service: legacyServiceName, account: account) else {
-            return nil
+        return nil
+    }
+
+    private enum KeychainLookup {
+        case found(Data)
+        case notFound
+        case failed(OSStatus)
+    }
+
+    /// Reads the current data-protection item, then copies a legacy keychain item forward.
+    /// An error other than "not found" stops the search so a locked or unreadable item is not treated as missing.
+    private static func fetchAccountData(account: String) -> KeychainLookup {
+        let services = [serviceName, legacyServiceName]
+        for service in services {
+            for dataProtection in [true, false] {
+                switch lookup(service: service, account: account, dataProtection: dataProtection) {
+                case .found(let data):
+                    if service != serviceName || !dataProtection {
+                        migrateLegacyItem(data, account: account, legacyService: service, legacyDataProtection: dataProtection)
+                    }
+                    return .found(data)
+                case .notFound:
+                    continue
+                case .failed(let status):
+                    return .failed(status)
+                }
+            }
         }
-        // One-time copy into the CoffeeSSH service. Leave the old item if the copy fails.
+        return .notFound
+    }
+
+    /// Copies an item into the data-protection keychain. Leaves the source in place if the copy fails.
+    private static func migrateLegacyItem(
+        _ data: Data,
+        account: String,
+        legacyService: String,
+        legacyDataProtection: Bool
+    ) {
         do {
-            try saveData(legacy, account: account)
-            deleteMatching(service: legacyServiceName, account: account)
+            try saveData(data, account: account)
+            deleteMatching(service: legacyService, account: account, dataProtection: legacyDataProtection)
         } catch {
-            return legacy
+            return
         }
-        return legacy
     }
 
     private static func deleteData(account: String) {
-        deleteMatching(service: serviceName, account: account)
-        deleteMatching(service: legacyServiceName, account: account)
-    }
-
-    private static func copyMatching(service: String, account: String) -> Data? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else {
-            return nil
+        for service in [serviceName, legacyServiceName] {
+            deleteMatching(service: service, account: account, dataProtection: true)
+            deleteMatching(service: service, account: account, dataProtection: false)
         }
-        return data
     }
 
-    private static func deleteMatching(service: String, account: String) {
-        let query: [String: Any] = [
+    private static func itemQuery(service: String, account: String, dataProtection: Bool) -> [String: Any] {
+        var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: account
         ]
+        // On macOS this opts into the data-protection keychain, where
+        // kSecAttrAccessibleWhenUnlockedThisDeviceOnly is honored. iOS already uses that keychain.
+        if dataProtection {
+            query[kSecUseDataProtectionKeychain as String] = true
+        }
+        return query
+    }
+
+    private static func lookup(service: String, account: String, dataProtection: Bool) -> KeychainLookup {
+        var query = itemQuery(service: service, account: account, dataProtection: dataProtection)
+        query[kSecReturnData as String] = true
+        query[kSecMatchLimit as String] = kSecMatchLimitOne
+
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        switch status {
+        case errSecSuccess:
+            guard let data = result as? Data else {
+                return .failed(errSecDecode)
+            }
+            return .found(data)
+        case errSecItemNotFound:
+            return .notFound
+        default:
+            return .failed(status)
+        }
+    }
+
+    private static func deleteMatching(service: String, account: String, dataProtection: Bool) {
+        let query = itemQuery(service: service, account: account, dataProtection: dataProtection)
         SecItemDelete(query as CFDictionary)
     }
 }

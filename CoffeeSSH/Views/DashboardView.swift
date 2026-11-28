@@ -62,6 +62,18 @@ private struct ConnectionsTabView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let reason = store.knownHostsUnavailableReason {
+                    Section {
+                        Label(reason, systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.red)
+                            .font(.subheadline)
+                    } header: {
+                        Text("Known Hosts Unavailable")
+                    } footer: {
+                        Text("CoffeeSSH will not connect, and it will not replace saved host keys, until the Keychain read succeeds.")
+                    }
+                }
+
                 // Active Live Sessions Banner
                 if !sessionManager.sessions.isEmpty {
                     Section {
@@ -609,7 +621,21 @@ private struct SettingsTabView: View {
                 Section {
                     Toggle("Lock App with Face ID / Passcode", isOn: Binding(
                         get: { store.settings.requireBiometricAppLock },
-                        set: { store.settings.requireBiometricAppLock = $0; store.save() }
+                        set: { newValue in
+                            if newValue {
+                                store.settings.requireBiometricAppLock = true
+                                store.save()
+                                return
+                            }
+                            Task {
+                                let approved = await AppSecurityLockManager.confirmDeviceOwner(
+                                    reason: "Turn off the CoffeeSSH app lock."
+                                )
+                                guard approved else { return }
+                                store.settings.requireBiometricAppLock = false
+                                store.save()
+                            }
+                        }
                     ))
 
                     Toggle("Hide Screen in App Switcher", isOn: Binding(
@@ -628,7 +654,11 @@ private struct SettingsTabView: View {
                 }
 
                 Section {
-                    if store.knownHosts.isEmpty {
+                    if let reason = store.knownHostsUnavailableReason {
+                        Text("Known hosts could not be read. Connections stay closed so a saved pin is not replaced.\n\(reason)")
+                            .foregroundStyle(.red)
+                            .font(.subheadline)
+                    } else if store.knownHosts.isEmpty {
                         Text("No trusted SSH host keys saved yet.")
                             .foregroundStyle(.secondary)
                             .font(.subheadline)

@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import LocalAuthentication
 import Network
 import NIOCore
 import NIOSSH
@@ -14,16 +15,10 @@ nonisolated struct SSHHostKeyChallenge: Sendable {
     let rawPublicKeyBase64: String
 }
 
-nonisolated struct SSHInteractivePrompt: Sendable, Identifiable {
-    let id = UUID()
-    let prompt: String
-    let echo: Bool
-}
-
-nonisolated struct SSHInteractiveChallenge: Sendable {
-    let title: String
-    let instruction: String
-    let prompts: [SSHInteractivePrompt]
+nonisolated enum SSHHostKeyVerdict: Equatable, Sendable {
+    case accept
+    case reject
+    case unavailable(String)
 }
 
 nonisolated struct SSHAuthConfiguration: Sendable {
@@ -31,6 +26,9 @@ nonisolated struct SSHAuthConfiguration: Sendable {
     let password: String?
     let ed25519PrivateKeyRaw: Data?
     let secureEnclaveP256KeyRepresentation: Data?
+    /// When true, the Secure Enclave key's access control includes `.userPresence`.
+    /// Authentication is evaluated on the main actor before the key is handed to NIO.
+    let secureEnclaveRequiresUserPresence: Bool
     let preferredMethod: SSHAuthMethod
 
     init(
@@ -38,12 +36,14 @@ nonisolated struct SSHAuthConfiguration: Sendable {
         password: String?,
         ed25519PrivateKeyRaw: Data?,
         secureEnclaveP256KeyRepresentation: Data? = nil,
+        secureEnclaveRequiresUserPresence: Bool = false,
         preferredMethod: SSHAuthMethod
     ) {
         self.username = username
         self.password = password
         self.ed25519PrivateKeyRaw = ed25519PrivateKeyRaw
         self.secureEnclaveP256KeyRepresentation = secureEnclaveP256KeyRepresentation
+        self.secureEnclaveRequiresUserPresence = secureEnclaveRequiresUserPresence
         self.preferredMethod = preferredMethod
     }
 }
@@ -51,9 +51,8 @@ nonisolated struct SSHAuthConfiguration: Sendable {
 nonisolated struct SSHClientCallbacks: Sendable {
     let onStatus: @Sendable (String) async -> Void
     let onOutput: @Sendable (Data) async -> Void
-    let onVerifyHostKey: @Sendable (SSHHostKeyChallenge) async -> Bool
+    let onVerifyHostKey: @Sendable (SSHHostKeyChallenge) async -> SSHHostKeyVerdict
     let onRequestPassword: @Sendable (_ username: String, _ host: String) async -> String?
-    let onKeyboardInteractive: @Sendable (SSHInteractiveChallenge) async -> [String]?
     let onDisconnect: @Sendable (String?) async -> Void
 }
 
@@ -63,6 +62,7 @@ nonisolated enum SSHClientError: LocalizedError {
     case protocolError(String)
     case algorithmNegotiationFailed(String)
     case hostKeyRejected
+    case knownHostsUnavailable(String)
     case authenticationFailed(String)
     case channelOpenFailed(String)
     case disconnected(String)
@@ -79,6 +79,8 @@ nonisolated enum SSHClientError: LocalizedError {
             return "No compatible SSH algorithm found: \(msg)"
         case .hostKeyRejected:
             return "Host key verification rejected."
+        case .knownHostsUnavailable(let msg):
+            return "Known hosts could not be read (\(msg)). Refusing to connect so a saved host key is not replaced."
         case .authenticationFailed(let msg):
             return "Authentication failed: \(msg)"
         case .channelOpenFailed(let msg):
@@ -151,6 +153,9 @@ actor SSHClient {
         keepAliveSeconds: Int = 30
     ) async throws {
         try await establishAuthenticatedTransport(auth: auth, keepAliveSeconds: keepAliveSeconds)
+        if isClosed {
+            throw SSHClientError.disconnected("Cancelled")
+        }
 
         await callbacks.onStatus("Opening interactive shell (\(terminalType))...")
         try await openInteractiveShell(cols: initialCols, rows: initialRows)
@@ -165,10 +170,16 @@ actor SSHClient {
         guard port >= 1, port <= 65535 else {
             throw SSHClientError.invalidPort
         }
+        if isClosed {
+            throw SSHClientError.disconnected("Cancelled")
+        }
 
         await callbacks.onStatus("Connecting to \(host):\(port)...")
 
-        let privateKey = try Self.buildPrivateKey(from: auth)
+        let privateKey = try await Self.buildPrivateKey(from: auth)
+        if isClosed {
+            throw SSHClientError.disconnected("Cancelled")
+        }
         let hostKeyDelegate = HostKeyValidationDelegate(
             hostKeyIdentifier: hostKeyIdentifier,
             callbacks: callbacks
@@ -226,22 +237,48 @@ actor SSHClient {
             channel = try await bootstrap.connect(host: host, port: port).get()
         } catch {
             authPromise.fail(error)
+            if isClosed {
+                throw SSHClientError.disconnected("Cancelled")
+            }
             throw Self.mapError(error, authDelegate: userAuthDelegate)
         }
 
+        // Publish the channel before the closed check so a disconnect that ran
+        // while `connect` was in flight cannot leave this channel ownerless.
         self.parentChannel = channel
+        if isClosed {
+            await abandonOpenChannel(channel)
+            throw SSHClientError.disconnected("Cancelled")
+        }
 
         await callbacks.onStatus("Negotiating SSH encryption & authenticating as \(auth.username)...")
 
         do {
             try await authPromise.futureResult.get()
         } catch {
+            let cancelled = isClosed
             isClosed = true
             hasNotifiedDisconnect = true
             try? await channel.close().get()
             self.parentChannel = nil
+            if cancelled {
+                throw SSHClientError.disconnected("Cancelled")
+            }
             throw Self.mapError(error, authDelegate: userAuthDelegate)
         }
+
+        if isClosed {
+            await abandonOpenChannel(channel)
+            throw SSHClientError.disconnected("Cancelled")
+        }
+    }
+
+    /// Closes a channel acquired after `disconnect()` already ran (when `parentChannel` was still nil).
+    private func abandonOpenChannel(_ channel: any Channel) async {
+        if let parent = parentChannel, parent === channel {
+            parentChannel = nil
+        }
+        try? await channel.close().get()
     }
 
     // MARK: - Interactive Shell & Multiplexed Subsystem Channels
@@ -518,12 +555,17 @@ actor SSHClient {
         await callbacks.onDisconnect(reason)
     }
 
-    private static func buildPrivateKey(from auth: SSHAuthConfiguration) throws -> NIOSSHPrivateKey? {
+    private static func buildPrivateKey(from auth: SSHAuthConfiguration) async throws -> NIOSSHPrivateKey? {
         guard auth.preferredMethod == .ed25519Key || auth.preferredMethod == .passwordAndKey else {
             return nil
         }
 
         if let enclaveRep = auth.secureEnclaveP256KeyRepresentation {
+            if auth.secureEnclaveRequiresUserPresence {
+                // Evaluate Face ID / passcode on the main actor and bind that LAContext
+                // to the key. Signing later on the NIO event loop then does not present UI.
+                return try await authenticatedSecureEnclaveKey(dataRepresentation: enclaveRep)
+            }
             let enclaveKey = try SecureEnclave.P256.Signing.PrivateKey(dataRepresentation: enclaveRep)
             return NIOSSHPrivateKey(secureEnclaveP256Key: enclaveKey)
         }
@@ -536,13 +578,45 @@ actor SSHClient {
         return nil
     }
 
+    @MainActor
+    private static func authenticatedSecureEnclaveKey(dataRepresentation: Data) async throws -> NIOSSHPrivateKey {
+        let context = LAContext()
+        context.localizedCancelTitle = "Cancel"
+        // Touch ID consults this window when the signature happens a moment later on the NIO loop.
+        // Face ID and passcode use the evaluated context passed into the Secure Enclave key.
+        context.touchIDAuthenticationAllowableReuseDuration = 60
+
+        var policyError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &policyError) else {
+            throw SSHClientError.authenticationFailed(
+                policyError?.localizedDescription
+                    ?? "Device authentication is not available for this Secure Enclave key."
+            )
+        }
+
+        let approved: Bool
+        do {
+            approved = try await context.evaluatePolicy(
+                .deviceOwnerAuthentication,
+                localizedReason: "Authorize CoffeeSSH to sign in with your Secure Enclave key."
+            )
+        } catch {
+            throw SSHClientError.authenticationFailed(error.localizedDescription)
+        }
+        guard approved else {
+            throw SSHClientError.authenticationFailed("Secure Enclave authentication was cancelled.")
+        }
+
+        let enclaveKey = try SecureEnclave.P256.Signing.PrivateKey(
+            dataRepresentation: dataRepresentation,
+            authenticationContext: context
+        )
+        return NIOSSHPrivateKey(secureEnclaveP256Key: enclaveKey)
+    }
+
     private static func mapError(_ error: Error, authDelegate: ClientUserAuthDelegate) -> SSHClientError {
         if let clientErr = error as? SSHClientError {
             return clientErr
-        }
-
-        if let detail = authDelegate.failureDetail {
-            return .authenticationFailed(detail)
         }
 
         if let sshErr = error as? NIOSSHError {
@@ -556,6 +630,12 @@ actor SSHClient {
             default:
                 return .protocolError(sshErr.description)
             }
+        }
+
+        // Only an unfinished authentication may be explained by the delegate's detail.
+        // A detail recorded before success must not relabel a later network drop.
+        if !authDelegate.authenticationSucceeded, let detail = authDelegate.failureDetail {
+            return .authenticationFailed(detail)
         }
 
         return .connectionFailed(error.localizedDescription)
@@ -593,11 +673,13 @@ private nonisolated final class HostKeyValidationDelegate: NIOSSHClientServerAut
 
         Task {
             await callbacks.onStatus("Verifying host key (\(formatted.fingerprint))...")
-            let trusted = await callbacks.onVerifyHostKey(challenge)
-            if trusted {
+            switch await callbacks.onVerifyHostKey(challenge) {
+            case .accept:
                 validationCompletePromise.succeed(())
-            } else {
+            case .reject:
                 validationCompletePromise.fail(SSHClientError.hostKeyRejected)
+            case .unavailable(let reason):
+                validationCompletePromise.fail(SSHClientError.knownHostsUnavailable(reason))
             }
         }
     }
@@ -615,11 +697,25 @@ private nonisolated final class ClientUserAuthDelegate: NIOSSHClientUserAuthenti
     private var triedPublicKey = false
     private var triedPassword = false
     private var _failureDetail: String?
+    private var _authenticationSucceeded = false
 
     var failureDetail: String? {
         lock.lock()
         defer { lock.unlock() }
         return _failureDetail
+    }
+
+    var authenticationSucceeded: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _authenticationSucceeded
+    }
+
+    func markAuthenticationSucceeded() {
+        lock.lock()
+        _authenticationSucceeded = true
+        _failureDetail = nil
+        lock.unlock()
     }
 
     init(
@@ -656,8 +752,15 @@ private nonisolated final class ClientUserAuthDelegate: NIOSSHClientUserAuthenti
                     )
                     return
                 } else {
-                    _failureDetail = "Server does not accept public key authentication."
                     triedPublicKey = true
+                    // A key+password identity can still authenticate. Don't record a terminal
+                    // failure that would later mask a network error.
+                    if auth.preferredMethod == .ed25519Key {
+                        _failureDetail = "Server does not accept public key authentication."
+                        lock.unlock()
+                        nextChallengePromise.succeed(nil)
+                        return
+                    }
                 }
             } else if auth.preferredMethod == .ed25519Key {
                 _failureDetail = "No SSH private key is configured for this identity."
@@ -758,6 +861,7 @@ private nonisolated final class TransportLifecycleHandler: ChannelInboundHandler
 
     func userInboundEventTriggered(context: ChannelHandlerContext, event: Any) {
         if event is UserAuthSuccessEvent {
+            userAuthDelegate.markAuthenticationSucceeded()
             if let promise = authPromise {
                 authPromise = nil
                 promise.succeed(())
@@ -788,7 +892,9 @@ private nonisolated final class TransportLifecycleHandler: ChannelInboundHandler
         let failureError: Error
         if let lastError {
             failureError = lastError
-        } else if let detail = userAuthDelegate.failureDetail {
+        } else if authPromise != nil,
+                  !userAuthDelegate.authenticationSucceeded,
+                  let detail = userAuthDelegate.failureDetail {
             failureError = SSHClientError.authenticationFailed(detail)
         } else {
             failureError = SSHClientError.disconnected("Remote host closed the connection.")

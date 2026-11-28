@@ -393,6 +393,9 @@ struct AppSettings: Codable, Equatable, Sendable {
     var requireBiometricAppLock: Bool = false
     var hideScreenInAppSwitcher: Bool = true
     var confirmMultilinePaste: Bool = true
+    /// Set after known hosts have been copied from `store.json` into the Keychain.
+    /// Later launches ignore any host keys still sitting in the JSON file.
+    var didMigrateKnownHostsToKeychain: Bool = false
 
     init() {}
 
@@ -408,5 +411,6 @@ struct AppSettings: Codable, Equatable, Sendable {
         requireBiometricAppLock = try container.decodeIfPresent(Bool.self, forKey: .requireBiometricAppLock) ?? false
         hideScreenInAppSwitcher = try container.decodeIfPresent(Bool.self, forKey: .hideScreenInAppSwitcher) ?? true
         confirmMultilinePaste = try container.decodeIfPresent(Bool.self, forKey: .confirmMultilinePaste) ?? true
+        didMigrateKnownHostsToKeychain = try container.decodeIfPresent(Bool.self, forKey: .didMigrateKnownHostsToKeychain) ?? false
     }
 }

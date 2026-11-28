@@ -6,6 +6,7 @@ import UIKit
 
 /// Full-screen multi-session terminal workspace.
 struct TerminalWorkspaceView: View {
+    @Environment(\.isAppLocked) private var isAppLocked
     @Bindable var store: SSHStore
     @Bindable var sessionManager: SessionManager
 
@@ -70,6 +71,7 @@ struct TerminalWorkspaceView: View {
                     if !showComposeBar {
                         TerminalKeyCaptureView(
                             isFocused: $isKeyboardFocused,
+                            acceptsInput: !isAppLocked,
                             onText: { session.sendTextInput($0) },
                             onPaste: { handlePaste($0, to: session) },
                             onBackspace: { session.sendBackspace() },
@@ -275,37 +277,35 @@ struct TerminalWorkspaceView: View {
                 PasswordPromptSheet(prompt: prompt)
                     .interactiveDismissDisabled()
             }
-            .sheet(item: Binding(
-                get: { session.pendingInteractivePrompt },
-                set: { newValue in
-                    if newValue == nil, let pending = session.pendingInteractivePrompt {
-                        pending.resolve(nil)
-                    }
-                }
-            )) { prompt in
-                KeyboardInteractiveSheet(prompt: prompt)
-                    .interactiveDismissDisabled()
-            }
             .alert(
                 "Paste Multi-Line Text?",
                 isPresented: Binding(
                     get: { pendingMultilinePaste != nil },
                     set: { if !$0 { pendingMultilinePaste = nil } }
-                )
-            ) {
+                ),
+                presenting: pendingMultilinePaste
+            ) { text in
                 Button("Paste") {
-                    if let text = pendingMultilinePaste {
-                        pendingMultilinePaste = nil
-                        session.sendPastedText(text)
-                    }
+                    session.sendPastedText(text)
                 }
-                Button("Cancel", role: .cancel) {
-                    pendingMultilinePaste = nil
+                Button("Cancel", role: .cancel) {}
+            } message: { text in
+                Text(multilinePasteMessage(for: text, bracketedPasteActive: session.emulator.bracketedPasteMode))
+            }
+            .onAppear {
+                session.inputSuppressed = isAppLocked
+            }
+            .onChange(of: isAppLocked) { _, locked in
+                session.inputSuppressed = locked
+                if locked {
+                    isKeyboardFocused = false
+                    isComposeFocused = false
+                } else {
+                    isKeyboardFocused = true
                 }
-            } message: {
-                if let text = pendingMultilinePaste {
-                    Text(multilinePasteMessage(for: text, bracketedPasteActive: session.emulator.bracketedPasteMode))
-                }
+            }
+            .onChange(of: session.id) { _, _ in
+                session.inputSuppressed = isAppLocked
             }
         }
     }
@@ -425,6 +425,7 @@ struct TerminalWorkspaceView: View {
                 }
                 .contentShape(Rectangle())
                 .onTapGesture {
+                    guard !isAppLocked else { return }
                     if showComposeBar {
                         isComposeFocused = true
                     } else {
@@ -595,64 +596,6 @@ private struct PasswordPromptSheet: View {
                 }
             }
             .onAppear { isFocused = true }
-        }
-        .presentationDetents([.medium])
-    }
-}
-
-// MARK: - Keyboard-Interactive Auth Sheet (PAM / 2FA / OTP)
-
-private struct KeyboardInteractiveSheet: View {
-    let prompt: PendingInteractivePrompt
-    @State private var answers: [String] = []
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                if !prompt.challenge.instruction.isEmpty {
-                    Section {
-                        Text(prompt.challenge.instruction)
-                            .font(.callout)
-                    }
-                }
-
-                Section("Server Prompts") {
-                    ForEach(Array(prompt.challenge.prompts.enumerated()), id: \.element.id) { index, item in
-                        let binding = Binding<String>(
-                            get: { index < answers.count ? answers[index] : "" },
-                            set: { newValue in
-                                while answers.count <= index { answers.append("") }
-                                answers[index] = newValue
-                            }
-                        )
-                        if item.echo {
-                            TextField(item.prompt, text: binding)
-                                .autocorrectionDisabled()
-                        } else {
-                            SecureField(item.prompt, text: binding)
-                        }
-                    }
-                }
-            }
-            .navigationTitle(prompt.challenge.title)
-            #if os(iOS)
-            .navigationBarTitleDisplayMode(.inline)
-            #endif
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") {
-                        prompt.resolve(nil)
-                    }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Submit") {
-                        prompt.resolve(answers)
-                    }
-                }
-            }
-            .onAppear {
-                answers = Array(repeating: "", count: prompt.challenge.prompts.count)
-            }
         }
         .presentationDetents([.medium])
     }

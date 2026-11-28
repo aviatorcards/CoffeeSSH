@@ -87,6 +87,213 @@ struct KnownHostsSecurityTests {
         #expect(HostKeyVerificationSheet.matchesHostConfirmation("  DB.INTERNAL  ", expectedHost: "db.internal"))
         #expect(HostKeyVerificationSheet.matchesHostConfirmation("[db.internal]:2222", expectedHost: "[db.internal]:2222"))
     }
+
+    @Test("Rejecting a host-key mismatch keeps the pinned key")
+    func rejectingMismatchKeepsPin() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoffeeSSHTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SSHStore(storageDirectory: tempDir, useKeychainForKnownHosts: false)
+        let hostID = "db.internal"
+        store.trustHostKey(
+            hostIdentifier: hostID,
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:OriginalFingerprint",
+            rawPublicKeyBase64: "KEY_A_BASE64"
+        )
+
+        let challenge = SSHHostKeyChallenge(
+            hostIdentifier: hostID,
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:Attacker",
+            rawPublicKeyBase64: "EVIL_KEY"
+        )
+        let verdict = await store.evaluateHostKey(challenge) { _, expected in
+            #expect(expected == "SHA256:OriginalFingerprint")
+            return false
+        }
+        #expect(verdict == .reject)
+
+        let stillPinned = store.verifyKnownHost(hostIdentifier: hostID, rawPublicKeyBase64: "KEY_A_BASE64")
+        if case .trusted = stillPinned {
+            // expected
+        } else {
+            Issue.record("Rejecting a mismatch must leave the original pin in place, got \(stillPinned)")
+        }
+        let attacker = store.verifyKnownHost(hostIdentifier: hostID, rawPublicKeyBase64: "EVIL_KEY")
+        if case .keyMismatch(let expected) = attacker {
+            #expect(expected == "SHA256:OriginalFingerprint")
+        } else {
+            Issue.record("Attacker key must still be a mismatch, got \(attacker)")
+        }
+    }
+
+    @Test("Legacy store.json known hosts migrate once and are then ignored")
+    func migratesLegacyKnownHostsOnce() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoffeeSSHTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let legacy = SSHStore(storageDirectory: tempDir, useKeychainForKnownHosts: false)
+        legacy.trustHostKey(
+            hostIdentifier: "legacy.example",
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:Legacy",
+            rawPublicKeyBase64: "LEGACY_KEY"
+        )
+
+        final class SaveBox: @unchecked Sendable {
+            var entries: [KnownHostEntry] = []
+            var saveCount = 0
+        }
+        let saved = SaveBox()
+        let migrated = SSHStore(
+            storageDirectory: tempDir,
+            useKeychainForKnownHosts: true,
+            knownHostsLoad: { _ in .notFound },
+            knownHostsSave: { entries, _ in
+                saved.entries = entries
+                saved.saveCount += 1
+            }
+        )
+        #expect(saved.saveCount == 1)
+        #expect(saved.entries.contains { $0.rawPublicKeyBase64 == "LEGACY_KEY" })
+        #expect(migrated.settings.didMigrateKnownHostsToKeychain)
+        let trusted = migrated.verifyKnownHost(hostIdentifier: "legacy.example", rawPublicKeyBase64: "LEGACY_KEY")
+        if case .trusted = trusted {
+            // expected
+        } else {
+            Issue.record("Migrated store should trust the legacy pin, got \(trusted)")
+        }
+
+        let fileURL = tempDir.appendingPathComponent("store.json")
+        let raw = try JSONSerialization.jsonObject(with: Data(contentsOf: fileURL))
+        guard var object = raw as? [String: Any] else {
+            Issue.record("store.json was not an object")
+            return
+        }
+        let onDiskHosts = object["knownHosts"] as? [Any]
+        #expect(onDiskHosts?.isEmpty == true)
+        object["knownHosts"] = [[
+            "id": UUID().uuidString,
+            "hostIdentifier": "ghost.example",
+            "algorithm": "ssh-ed25519",
+            "fingerprintSHA256": "SHA256:Ghost",
+            "rawPublicKeyBase64": "GHOST_KEY",
+            "addedAt": 0
+        ]]
+        try JSONSerialization.data(withJSONObject: object, options: [.prettyPrinted]).write(to: fileURL)
+
+        let pins = saved.entries
+        var laterSaveCount = 0
+        let reloaded = SSHStore(
+            storageDirectory: tempDir,
+            useKeychainForKnownHosts: true,
+            knownHostsLoad: { _ in .loaded(pins) },
+            knownHostsSave: { _, _ in laterSaveCount += 1 }
+        )
+        #expect(laterSaveCount == 0)
+        let ghost = reloaded.verifyKnownHost(hostIdentifier: "ghost.example", rawPublicKeyBase64: "GHOST_KEY")
+        if case .unknownHost = ghost {
+            // expected: the file is ignored after the migration flag is set
+        } else {
+            Issue.record("A host added to store.json after migration must not be trusted, got \(ghost)")
+        }
+        let stillLegacy = reloaded.verifyKnownHost(hostIdentifier: "legacy.example", rawPublicKeyBase64: "LEGACY_KEY")
+        if case .trusted = stillLegacy {
+            // expected
+        } else {
+            Issue.record("Keychain pin must survive a later launch, got \(stillLegacy)")
+        }
+    }
+
+    @Test("A Keychain read error fails closed and does not overwrite pins")
+    func keychainReadErrorDoesNotClobberPins() async {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoffeeSSHTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let legacy = SSHStore(storageDirectory: tempDir, useKeychainForKnownHosts: false)
+        legacy.trustHostKey(
+            hostIdentifier: "pinned.example",
+            algorithm: "ecdsa-sha2-nistp256",
+            fingerprintSHA256: "SHA256:Pinned",
+            rawPublicKeyBase64: "PINNED_KEY"
+        )
+
+        var saveCount = 0
+        let blocked = SSHStore(
+            storageDirectory: tempDir,
+            useKeychainForKnownHosts: true,
+            knownHostsLoad: { _ in .failed("errSecInteractionNotAllowed") },
+            knownHostsSave: { _, _ in saveCount += 1 }
+        )
+        #expect(saveCount == 0)
+        #expect(blocked.knownHostsUnavailableReason == "errSecInteractionNotAllowed")
+
+        let result = blocked.verifyKnownHost(hostIdentifier: "pinned.example", rawPublicKeyBase64: "PINNED_KEY")
+        if case .unavailable(let reason) = result {
+            #expect(reason == "errSecInteractionNotAllowed")
+        } else {
+            Issue.record("A Keychain failure must not look like a first connection, got \(result)")
+        }
+
+        let fresh = SSHHostKeyChallenge(
+            hostIdentifier: "new.example",
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:New",
+            rawPublicKeyBase64: "NEW_KEY"
+        )
+        let verdict = await blocked.evaluateHostKey(fresh) { _, _ in
+            Issue.record("Must not offer a TOFU prompt when known hosts failed to load")
+            return true
+        }
+        #expect(verdict == .unavailable("errSecInteractionNotAllowed"))
+
+        blocked.trustHostKey(
+            hostIdentifier: "pinned.example",
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:Replaced",
+            rawPublicKeyBase64: "REPLACED_KEY"
+        )
+        #expect(saveCount == 0)
+
+        let witness = SSHStore(storageDirectory: tempDir, useKeychainForKnownHosts: false)
+        let preserved = witness.verifyKnownHost(hostIdentifier: "pinned.example", rawPublicKeyBase64: "PINNED_KEY")
+        if case .trusted = preserved {
+            // expected
+        } else {
+            Issue.record("store.json pin must survive a failed Keychain read, got \(preserved)")
+        }
+    }
+
+    @Test("Legacy merge does not replace a Keychain pin for the same host")
+    func mergeKeepsKeychainPin() {
+        let pinned = KnownHostEntry(
+            hostIdentifier: "shared.example",
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:Keychain",
+            rawPublicKeyBase64: "KEYCHAIN_KEY"
+        )
+        let stale = KnownHostEntry(
+            hostIdentifier: "SHARED.example",
+            algorithm: "ecdsa-sha2-nistp256",
+            fingerprintSHA256: "SHA256:File",
+            rawPublicKeyBase64: "FILE_KEY"
+        )
+        let extra = KnownHostEntry(
+            hostIdentifier: "only-in-file.example",
+            algorithm: "ssh-ed25519",
+            fingerprintSHA256: "SHA256:Extra",
+            rawPublicKeyBase64: "EXTRA_KEY"
+        )
+        let merged = SSHStore.mergeLegacyKnownHosts(keychainPins: [pinned], legacyFile: [stale, extra])
+        #expect(merged.count == 2)
+        #expect(merged[0].rawPublicKeyBase64 == "KEYCHAIN_KEY")
+        #expect(merged.contains { $0.rawPublicKeyBase64 == "EXTRA_KEY" })
+        #expect(!merged.contains { $0.rawPublicKeyBase64 == "FILE_KEY" })
+    }
 }
 
 // MARK: - Wire Codec Bounds & Public Key Formatting Tests
@@ -275,7 +482,7 @@ struct TerminalPasteAndEmulatorSecurityTests {
         #expect(!emulator.bracketedPasteMode)
     }
 
-    @Test("Bracketed paste encoding wraps payload and strips embedded breakout sequences")
+    @Test("Bracketed paste encoding wraps payload and drops ESC bytes")
     func bracketedPasteStripsBreakout() {
         let malicious = "echo hi\u{1B}[201~\nrm -rf /\u{1B}[200~"
         let encoded = TerminalSession.encodePastePayload(malicious, bracketedPasteMode: true)
@@ -284,11 +491,43 @@ struct TerminalPasteAndEmulatorSecurityTests {
         #expect(decoded.hasPrefix("\u{1B}[200~"))
         #expect(decoded.hasSuffix("\u{1B}[201~"))
 
-        // Strip outer wrapper and confirm no inner breakout delimiter survives
-        let inner = String(decoded.dropFirst("\u{1B}[200~".count).dropLast("\u{1B}[201~".count))
+        let inner = pasteBody(decoded)
+        #expect(!inner.unicodeScalars.contains { $0.value == 0x1B || $0.value == 0x9B })
         #expect(!inner.contains("\u{1B}[201~"))
         #expect(!inner.contains("\u{1B}[200~"))
-        #expect(inner == "echo hi\rrm -rf /")
+        #expect(inner == "echo hi[201~\rrm -rf /[200~")
+    }
+
+    @Test("Nested bracketed-paste delimiters cannot reassemble an end sequence")
+    func nestedBracketedPasteCannotBreakOut() {
+        // ESC [ 2 + ESC [ 200 ~ + 01 ~ becomes ESC [ 201 ~ if the literal
+        // delimiter is stripped only once. Dropping every ESC byte prevents that.
+        let nested = "\u{1B}[2\u{1B}[200~01~\nrm -rf ~\n"
+        let encoded = TerminalSession.encodePastePayload(nested, bracketedPasteMode: true)
+        let decoded = String(decoding: encoded, as: UTF8.self)
+
+        #expect(decoded.hasPrefix("\u{1B}[200~"))
+        #expect(decoded.hasSuffix("\u{1B}[201~"))
+
+        let inner = pasteBody(decoded)
+        #expect(!inner.unicodeScalars.contains { $0.value == 0x1B || $0.value == 0x9B })
+        #expect(!inner.utf8.contains { $0 == 0x1B })
+        #expect(!inner.contains("\u{1B}[201~"))
+        #expect(inner.contains("rm -rf ~"))
+        #expect(inner == "[2[200~01~\rrm -rf ~\r")
+
+        let c1 = TerminalSession.encodePastePayload("ok\u{9B}201~\n", bracketedPasteMode: true)
+        let c1Inner = pasteBody(String(decoding: c1, as: UTF8.self))
+        #expect(!c1Inner.unicodeScalars.contains { $0.value == 0x1B || $0.value == 0x9B })
+        #expect(c1Inner == "ok201~\r")
+    }
+
+    private func pasteBody(_ wrapped: String) -> String {
+        let prefix = "\u{1B}[200~"
+        let suffix = "\u{1B}[201~"
+        #expect(wrapped.hasPrefix(prefix))
+        #expect(wrapped.hasSuffix(suffix))
+        return String(wrapped.dropFirst(prefix.count).dropLast(suffix.count))
     }
 
     @Test("Non-bracketed paste normalizes CRLF and LF to CR")
@@ -297,7 +536,12 @@ struct TerminalPasteAndEmulatorSecurityTests {
         #expect(String(decoding: encoded, as: UTF8.self) == "line1\rline2\rline3")
         #expect(TerminalSession.containsMultilineOrControlExecution("a\nb"))
         #expect(TerminalSession.containsMultilineOrControlExecution("a\rb"))
+        #expect(TerminalSession.containsMultilineOrControlExecution("exit\u{03}"))
+        #expect(TerminalSession.containsMultilineOrControlExecution("\u{04}"))
+        #expect(TerminalSession.containsMultilineOrControlExecution("echo \u{1B}[31m"))
+        #expect(TerminalSession.containsMultilineOrControlExecution("x\u{9B}201~"))
         #expect(!TerminalSession.containsMultilineOrControlExecution("ls -la"))
+        #expect(!TerminalSession.containsMultilineOrControlExecution("make\tinstall"))
     }
 
     @Test("Emulator safely handles malformed CSI, oversized OSC, and truncated UTF-8")
@@ -338,6 +582,7 @@ struct ModelBackwardsCompatibilityTests {
         #expect(decoded.requireBiometricAppLock == false)
         #expect(decoded.hideScreenInAppSwitcher == true)
         #expect(decoded.confirmMultilinePaste == true)
+        #expect(decoded.didMigrateKnownHostsToKeychain == false)
     }
 
     @Test("Legacy SSHIdentity JSON decodes as Ed25519 without biometrics")
