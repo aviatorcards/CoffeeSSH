@@ -23,6 +23,19 @@ struct TerminalWorkspaceView: View {
     @State private var zoomBaseFontSize: CGFloat?
     @State private var isZooming: Bool = false
 
+    // Text selection. The anchor is the word or drag origin; handles move anchor/head.
+    @State private var textSelection: TerminalTextSelection?
+    @State private var selectionBase: TerminalTextSelection?
+    @State private var isAdjustingSelection = false
+    @State private var draggingAnchor = true
+    @State private var cellMetrics: CGSize = .zero
+    @State private var selectionMenuToken = 0
+    @State private var selectionMenuPoint: CGPoint = .zero
+
+    private let terminalLineSpacing: CGFloat = 1.5
+    private let terminalHorizontalPadding: CGFloat = 8
+    private let terminalVerticalPadding: CGFloat = 6
+
     @FocusState private var isComposeFocused: Bool
 
     var body: some View {
@@ -72,12 +85,13 @@ struct TerminalWorkspaceView: View {
                         TerminalKeyCaptureView(
                             isFocused: $isKeyboardFocused,
                             acceptsInput: !isAppLocked,
-                            onText: { session.sendTextInput($0) },
+                            onText: { text in sendToTerminal(session) { session.sendTextInput(text) } },
                             onPaste: { handlePaste($0, to: session) },
-                            onBackspace: { session.sendBackspace() },
-                            onReturn: { session.sendReturn() },
-                            onSpecialKey: { session.sendSpecialKey($0) },
-                            onRawBytes: { session.sendRawBytes($0) }
+                            onCopy: { copySelection(from: session) },
+                            onBackspace: { sendToTerminal(session) { session.sendBackspace() } },
+                            onReturn: { sendToTerminal(session) { session.sendReturn() } },
+                            onSpecialKey: { key in sendToTerminal(session) { session.sendSpecialKey(key) } },
+                            onRawBytes: { bytes in sendToTerminal(session) { session.sendRawBytes(bytes) } }
                         )
                         .frame(width: 1, height: 1)
                         .opacity(0.01)
@@ -128,6 +142,9 @@ struct TerminalWorkspaceView: View {
                         } else {
                             isKeyboardFocused.toggle()
                         }
+                    },
+                    onPaste: {
+                        pasteFromClipboard(to: session)
                     }
                 )
             }
@@ -169,10 +186,8 @@ struct TerminalWorkspaceView: View {
                     .help("Browse files over SFTP")
 
                     Button {
-                        if let pasted = ClipboardHelper.paste(), !pasted.isEmpty {
-                            HapticsHelper.lightImpact(enabled: store.settings.enableHaptics)
-                            handlePaste(pasted, to: session)
-                        }
+                        HapticsHelper.lightImpact(enabled: store.settings.enableHaptics)
+                        pasteFromClipboard(to: session)
                     } label: {
                         Image(systemName: "doc.on.clipboard")
                     }
@@ -212,11 +227,7 @@ struct TerminalWorkspaceView: View {
 
                         Button {
                             ClipboardHelper.copySensitive(session.emulator.plainTextTranscript())
-                            withAnimation { copiedToastVisible = true }
-                            Task {
-                                try? await Task.sleep(for: .seconds(1.5))
-                                withAnimation { copiedToastVisible = false }
-                            }
+                            showCopiedToast()
                         } label: {
                             Label("Copy Terminal Output", systemImage: "doc.on.doc")
                         }
@@ -300,12 +311,16 @@ struct TerminalWorkspaceView: View {
                 if locked {
                     isKeyboardFocused = false
                     isComposeFocused = false
+                    textSelection = nil
+                    selectionBase = nil
                 } else {
                     isKeyboardFocused = true
                 }
             }
             .onChange(of: session.id) { _, _ in
                 session.inputSuppressed = isAppLocked
+                textSelection = nil
+                selectionBase = nil
             }
         }
     }
@@ -407,49 +422,124 @@ struct TerminalWorkspaceView: View {
     }
 
     private func terminalCanvas(for session: TerminalSession) -> some View {
+        let lineHeight = resolvedLineHeight(for: session)
+        let charWidth = resolvedCharWidth(for: session)
         GeometryReader { geo in
             ScrollViewReader { proxy in
                 ScrollView([.vertical], showsIndicators: true) {
-                    LazyVStack(alignment: .leading, spacing: 1.5) {
+                    LazyVStack(alignment: .leading, spacing: terminalLineSpacing) {
                         ForEach(session.renderedLines) { line in
                             Text(line.attributed)
                                 .lineLimit(1)
                                 .fixedSize(horizontal: true, vertical: false)
+                                .frame(height: lineHeight, alignment: .leading)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .id(line.id)
                         }
                     }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
-                    .frame(minHeight: geo.size.height, alignment: .topLeading)
-                }
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    guard !isAppLocked else { return }
-                    if showComposeBar {
-                        isComposeFocused = true
-                    } else {
-                        isKeyboardFocused = true
+                    .padding(.horizontal, terminalHorizontalPadding)
+                    .padding(.vertical, terminalVerticalPadding)
+                    .frame(maxWidth: .infinity, minHeight: geo.size.height, alignment: .topLeading)
+                    .overlay {
+                        TerminalSelectionSurface(
+                            chrome: selectionChrome(
+                                columns: session.emulator.columns,
+                                lineCount: session.renderedLines.count,
+                                charWidth: charWidth,
+                                lineHeight: lineHeight
+                            ),
+                            menuToken: selectionMenuToken,
+                            menuPoint: selectionMenuPoint,
+                            canCopy: selectionString(for: session) != nil,
+                            canPaste: clipboardHasText,
+                            interactionsEnabled: !isAppLocked,
+                            onTap: { point in
+                                handleTerminalTap(
+                                    at: point,
+                                    session: session,
+                                    charWidth: charWidth,
+                                    lineHeight: lineHeight
+                                )
+                            },
+                            onWordSelect: { point in
+                                beginWordSelection(
+                                    at: point,
+                                    session: session,
+                                    charWidth: charWidth,
+                                    lineHeight: lineHeight
+                                )
+                            },
+                            onDragBegan: { point in
+                                beginDragSelection(
+                                    at: point,
+                                    session: session,
+                                    charWidth: charWidth,
+                                    lineHeight: lineHeight
+                                )
+                            },
+                            onExtend: { point in
+                                extendSelection(
+                                    to: point,
+                                    session: session,
+                                    charWidth: charWidth,
+                                    lineHeight: lineHeight
+                                )
+                            },
+                            onGestureEnded: { point, dragged, showMenu in
+                                isAdjustingSelection = false
+                                guard !isAppLocked else { return }
+                                if !dragged {
+                                    handleTerminalTap(
+                                        at: point,
+                                        session: session,
+                                        charWidth: charWidth,
+                                        lineHeight: lineHeight
+                                    )
+                                    return
+                                }
+                                isKeyboardFocused = showComposeBar ? isKeyboardFocused : true
+                                if showMenu {
+                                    presentSelectionMenu(at: point, session: session)
+                                }
+                            },
+                            onHandleDrag: { isStart, point, phase in
+                                dragSelectionHandle(
+                                    isStart: isStart,
+                                    point: point,
+                                    phase: phase,
+                                    session: session,
+                                    charWidth: charWidth,
+                                    lineHeight: lineHeight
+                                )
+                            },
+                            onPinchBegan: {
+                                if zoomBaseFontSize == nil {
+                                    zoomBaseFontSize = session.fontSize
+                                }
+                                isZooming = true
+                            },
+                            onPinchChanged: { scale in
+                                if let base = zoomBaseFontSize {
+                                    session.updateFontSize(base * scale)
+                                    recalculatePTYSize(for: session, in: geo.size)
+                                }
+                            },
+                            onPinchEnded: {
+                                zoomBaseFontSize = nil
+                                isZooming = false
+                            },
+                            onCopy: { copySelection(from: session) },
+                            onPaste: { pasteFromClipboard(to: session) }
+                        )
+                    }
+                    .background {
+                        terminalCellProbe(fontSize: session.fontSize)
                     }
                 }
-                .gesture(
-                    MagnifyGesture()
-                        .onChanged { value in
-                            if zoomBaseFontSize == nil {
-                                zoomBaseFontSize = session.fontSize
-                            }
-                            isZooming = true
-                            if let base = zoomBaseFontSize {
-                                session.updateFontSize(base * value.magnification)
-                                recalculatePTYSize(for: session, in: geo.size)
-                            }
-                        }
-                        .onEnded { _ in
-                            zoomBaseFontSize = nil
-                            isZooming = false
-                        }
-                )
+                .scrollDisabled(isAdjustingSelection)
                 .onChange(of: session.renderVersion) { _, _ in
+                    // Leave the viewport alone while a selection is active so scrollback stays put.
+                    guard textSelection == nil, !isAdjustingSelection else { return }
                     if let lastID = session.renderedLines.last?.id {
                         proxy.scrollTo(lastID, anchor: .bottom)
                     }
@@ -513,6 +603,8 @@ struct TerminalWorkspaceView: View {
 
     private func handlePaste(_ text: String, to session: TerminalSession) {
         guard !text.isEmpty else { return }
+        textSelection = nil
+        selectionBase = nil
         if store.settings.confirmMultilinePaste && TerminalSession.containsMultilineOrControlExecution(text) {
             pendingMultilinePaste = text
         } else {
@@ -536,6 +628,256 @@ struct TerminalWorkspaceView: View {
         let payload = composeText + "\r"
         composeText = ""
         session.sendRawBytes(Data(payload.utf8))
+    }
+
+    private var clipboardHasText: Bool {
+        !(ClipboardHelper.paste()?.isEmpty ?? true)
+    }
+
+    private func resolvedLineHeight(for session: TerminalSession) -> CGFloat {
+        cellMetrics.height > 1 ? cellMetrics.height : max(12, session.fontSize * 1.2)
+    }
+
+    private func resolvedCharWidth(for session: TerminalSession) -> CGFloat {
+        cellMetrics.width > 1 ? cellMetrics.width : max(5.5, session.fontSize * 0.6)
+    }
+
+    private func terminalCellProbe(fontSize: CGFloat) -> some View {
+        Color.clear
+            .frame(width: 0, height: 0)
+            .overlay(alignment: .topLeading) {
+                Text("M")
+                    .font(.system(size: fontSize, design: .monospaced))
+                    .fixedSize()
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.preference(key: TerminalCellMetricKey.self, value: proxy.size)
+                        }
+                    }
+                    .opacity(0)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+            .allowsHitTesting(false)
+            .onPreferenceChange(TerminalCellMetricKey.self) { size in
+                if size.width > 1, size.height > 1, size != cellMetrics {
+                    cellMetrics = size
+                }
+            }
+    }
+
+    private func cell(
+        at point: CGPoint,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) -> TerminalPoint {
+        let lineCount = session.renderedLines.count
+        let columns = session.emulator.columns
+        guard lineCount > 0, columns > 0, charWidth > 0 else {
+            return TerminalPoint(line: 0, column: 0)
+        }
+        let stride = lineHeight + terminalLineSpacing
+        let line = min(max(0, Int(floor((point.y - terminalVerticalPadding) / stride))), lineCount - 1)
+        let column = min(max(0, Int(floor((point.x - terminalHorizontalPadding) / charWidth))), columns - 1)
+        return TerminalPoint(line: line, column: column)
+    }
+
+    private func selectionChrome(
+        columns: Int,
+        lineCount: Int,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) -> TerminalSelectionChrome {
+        guard let textSelection, lineCount > 0, columns > 0 else { return TerminalSelectionChrome() }
+        let (start, end) = textSelection.normalized
+        let firstLine = min(max(0, start.line), lineCount - 1)
+        let lastLine = min(max(0, end.line), lineCount - 1)
+        guard firstLine <= lastLine else { return TerminalSelectionChrome() }
+        let stride = lineHeight + terminalLineSpacing
+        var rects: [CGRect] = []
+        for line in firstLine...lastLine {
+            let startColumn = line == start.line ? min(max(0, start.column), columns - 1) : 0
+            let endColumn = line == end.line ? min(max(0, end.column), columns - 1) : columns - 1
+            let lower = min(startColumn, endColumn)
+            let upper = max(startColumn, endColumn)
+            rects.append(
+                CGRect(
+                    x: terminalHorizontalPadding + CGFloat(lower) * charWidth,
+                    y: terminalVerticalPadding + CGFloat(line) * stride,
+                    width: CGFloat(upper - lower + 1) * charWidth,
+                    height: lineHeight
+                )
+            )
+        }
+        guard let first = rects.first, let last = rects.last else { return TerminalSelectionChrome() }
+        return TerminalSelectionChrome(
+            rects: rects,
+            startHandle: CGPoint(x: first.minX, y: first.minY),
+            endHandle: CGPoint(x: last.maxX, y: last.maxY),
+            showsHandles: true
+        )
+    }
+
+    private func beginWordSelection(
+        at point: CGPoint,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) {
+        guard !isAppLocked else { return }
+        let origin = cell(at: point, session: session, charWidth: charWidth, lineHeight: lineHeight)
+        let word = session.emulator.wordSelection(at: origin)
+        textSelection = word
+        selectionBase = word
+        isAdjustingSelection = true
+        isKeyboardFocused = showComposeBar ? isKeyboardFocused : true
+    }
+
+    private func beginDragSelection(
+        at point: CGPoint,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) {
+        guard !isAppLocked else { return }
+        let origin = cell(at: point, session: session, charWidth: charWidth, lineHeight: lineHeight)
+        let selection = TerminalTextSelection(anchor: origin, head: origin)
+        textSelection = selection
+        selectionBase = selection
+        isAdjustingSelection = true
+    }
+
+    private func extendSelection(
+        to point: CGPoint,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) {
+        guard !isAppLocked else { return }
+        let target = cell(at: point, session: session, charWidth: charWidth, lineHeight: lineHeight)
+        let base = selectionBase ?? textSelection
+        guard let base else {
+            textSelection = TerminalTextSelection(anchor: target, head: target)
+            selectionBase = textSelection
+            return
+        }
+        let (start, end) = base.normalized
+        let points = [start, end, target]
+        guard let lower = points.min(), let upper = points.max() else { return }
+        textSelection = TerminalTextSelection(anchor: lower, head: upper)
+    }
+
+    private func dragSelectionHandle(
+        isStart: Bool,
+        point: CGPoint,
+        phase: Int,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) {
+        guard !isAppLocked else { return }
+        if phase == 0 {
+            isAdjustingSelection = true
+            guard let textSelection else { return }
+            let startIsAnchor = textSelection.anchor <= textSelection.head
+            draggingAnchor = isStart ? startIsAnchor : !startIsAnchor
+            return
+        }
+        if phase == 2 {
+            isAdjustingSelection = false
+            presentSelectionMenu(at: point, session: session)
+            return
+        }
+        guard var selection = textSelection else { return }
+        let target = cell(at: point, session: session, charWidth: charWidth, lineHeight: lineHeight)
+        if draggingAnchor {
+            selection.anchor = target
+        } else {
+            selection.head = target
+        }
+        textSelection = selection
+    }
+
+    private func handleTerminalTap(
+        at point: CGPoint,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) {
+        guard !isAppLocked else { return }
+        if showComposeBar {
+            isComposeFocused = true
+        } else {
+            isKeyboardFocused = true
+        }
+        if let textSelection,
+           selectionContains(
+               point,
+               selection: textSelection,
+               session: session,
+               charWidth: charWidth,
+               lineHeight: lineHeight
+           ) {
+            presentSelectionMenu(at: point, session: session)
+            return
+        }
+        self.textSelection = nil
+        selectionBase = nil
+        presentSelectionMenu(at: point, session: session)
+    }
+
+    private func selectionContains(
+        _ point: CGPoint,
+        selection: TerminalTextSelection,
+        session: TerminalSession,
+        charWidth: CGFloat,
+        lineHeight: CGFloat
+    ) -> Bool {
+        let target = cell(at: point, session: session, charWidth: charWidth, lineHeight: lineHeight)
+        let (start, end) = selection.normalized
+        return target >= start && target <= end
+    }
+
+    private func presentSelectionMenu(at point: CGPoint, session: TerminalSession) {
+        let canCopy = selectionString(for: session) != nil
+        guard canCopy || clipboardHasText else { return }
+        if !showComposeBar {
+            isKeyboardFocused = true
+        }
+        selectionMenuPoint = point
+        selectionMenuToken += 1
+    }
+
+    private func selectionString(for session: TerminalSession) -> String? {
+        guard let textSelection else { return nil }
+        let text = session.emulator.selectedText(textSelection)
+        return text.isEmpty ? nil : text
+    }
+
+    private func copySelection(from session: TerminalSession) {
+        guard let text = selectionString(for: session) else { return }
+        ClipboardHelper.copySensitive(text)
+        showCopiedToast()
+    }
+
+    private func pasteFromClipboard(to session: TerminalSession) {
+        guard let pasted = ClipboardHelper.paste(), !pasted.isEmpty else { return }
+        handlePaste(pasted, to: session)
+    }
+
+    private func showCopiedToast() {
+        withAnimation { copiedToastVisible = true }
+        Task {
+            try? await Task.sleep(for: .seconds(1.5))
+            withAnimation { copiedToastVisible = false }
+        }
+    }
+
+    private func sendToTerminal(_ session: TerminalSession, _ body: () -> Void) {
+        textSelection = nil
+        selectionBase = nil
+        body()
     }
 
     private func recalculatePTYSize(for session: TerminalSession, in size: CGSize) {
@@ -667,6 +1009,16 @@ private struct SessionOptionsSheet: View {
             }
         }
         .presentationDetents([.medium, .large])
+    }
+}
+
+private struct TerminalCellMetricKey: PreferenceKey {
+    static var defaultValue: CGSize = .zero
+    static func reduce(value: inout CGSize, nextValue: () -> CGSize) {
+        let next = nextValue()
+        if next.width > 0, next.height > 0 {
+            value = next
+        }
     }
 }
 

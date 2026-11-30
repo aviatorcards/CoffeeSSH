@@ -559,6 +559,195 @@ struct TerminalPasteAndEmulatorSecurityTests {
     }
 }
 
+// MARK: - Terminal Selection
+
+@Suite("Terminal Text Selection")
+@MainActor
+struct TerminalTextSelectionTests {
+    private func cell(
+        _ character: Character,
+        continuation: Bool = false,
+        placeholder: Bool = false
+    ) -> TerminalCell {
+        TerminalCell(
+            character: character,
+            isWideContinuation: continuation,
+            isPlaceholder: placeholder
+        )
+    }
+
+    private func padded(_ cells: [TerminalCell], columns: Int = 20) -> [TerminalCell] {
+        var row = cells
+        while row.count < columns {
+            row.append(cell(" ", placeholder: true))
+        }
+        return row
+    }
+
+    private func select(_ lines: [TerminalSelectableLine], from start: TerminalPoint, to end: TerminalPoint) -> String {
+        TerminalSelectionText.string(
+            lines: lines,
+            selection: TerminalTextSelection(anchor: start, head: end)
+        )
+    }
+
+    @Test("Wide characters are copied once, including a range that starts on the continuation cell")
+    func wideCharacters() {
+        #expect(TerminalDisplayWidth.columns(for: "A") == 1)
+        #expect(TerminalDisplayWidth.columns(for: "你") == 2)
+        #expect(TerminalDisplayWidth.columns(for: "😀") == 2)
+
+        // A 你· B 😀· C
+        let row = padded([
+            cell("A"),
+            cell("你"),
+            cell(" ", continuation: true),
+            cell("B"),
+            cell("😀"),
+            cell(" ", continuation: true),
+            cell("C"),
+        ])
+        let lines = [TerminalSelectableLine(cells: row)]
+
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 0, column: 6)) == "A你B😀C")
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 2), to: TerminalPoint(line: 0, column: 2)) == "你")
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 2), to: TerminalPoint(line: 0, column: 4)) == "你B😀")
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 5), to: TerminalPoint(line: 0, column: 6)) == "😀C")
+    }
+
+    @Test("Soft-wrapped rows join, and a hard break stays a newline")
+    func wrappedLines() {
+        let wrapped = TerminalSelectableLine(
+            cells: padded(Array(repeating: cell("x"), count: 20)),
+            softWrapped: true
+        )
+        let tail = TerminalSelectableLine(cells: padded(Array(repeating: cell("y"), count: 5)))
+        let next = TerminalSelectableLine(cells: padded([cell("N"), cell("E"), cell("X"), cell("T")]))
+        let lines = [wrapped, tail, next]
+
+        #expect(
+            select(lines, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 1, column: 4))
+                == String(repeating: "x", count: 20) + String(repeating: "y", count: 5)
+        )
+        #expect(
+            select(lines, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 2, column: 3))
+                == String(repeating: "x", count: 20) + String(repeating: "y", count: 5) + "\nNEXT"
+        )
+
+        let hard = [
+            TerminalSelectableLine(cells: padded([cell("h"), cell("e"), cell("l"), cell("l"), cell("o")])),
+            TerminalSelectableLine(cells: padded([cell("w"), cell("o"), cell("r"), cell("l"), cell("d")])),
+        ]
+        #expect(select(hard, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 1, column: 4)) == "hello\nworld")
+    }
+
+    @Test("Trailing whitespace is trimmed per logical line, and spaces before a wrap are kept")
+    func trailingWhitespace() {
+        let spaced = padded([
+            cell("h"), cell("i"), cell(" "), cell(" "), cell(" "),
+            cell("t"), cell("h"), cell("e"), cell("r"), cell("e"),
+            cell(" "), cell(" "), cell(" "),
+        ])
+        let lines = [TerminalSelectableLine(cells: spaced)]
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 0, column: 19)) == "hi   there")
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 0, column: 4)) == "hi")
+        #expect(select(lines, from: TerminalPoint(line: 0, column: 1), to: TerminalPoint(line: 0, column: 5)) == "i   t")
+
+        let prefix = "hello" + String(repeating: " ", count: 15)
+        var wrappedCells: [TerminalCell] = []
+        for character in prefix {
+            wrappedCells.append(cell(character))
+        }
+        let continued = padded([
+            cell("w"), cell("o"), cell("r"), cell("l"), cell("d"),
+            cell(" "), cell(" "), cell(" "),
+        ])
+        let wrappedLines = [
+            TerminalSelectableLine(cells: wrappedCells, softWrapped: true),
+            TerminalSelectableLine(cells: continued),
+        ]
+        #expect(
+            select(wrappedLines, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 1, column: 19))
+                == prefix + "world"
+        )
+
+        let indented = [
+            TerminalSelectableLine(cells: padded([cell("a")])),
+            TerminalSelectableLine(cells: padded([cell(" "), cell(" "), cell("n"), cell("e"), cell("x"), cell("t"), cell(" ")])),
+        ]
+        #expect(select(indented, from: TerminalPoint(line: 0, column: 0), to: TerminalPoint(line: 1, column: 19)) == "a\n  next")
+    }
+
+    @Test("The emulator's own grid round-trips wide glyphs, wraps, scrollback, and trailing spaces")
+    func emulatorGrid() {
+        let wide = TerminalEmulator(columns: 20, rows: 6)
+        wide.feedString("A你B😀C")
+        #expect(
+            wide.selectedText(TerminalTextSelection(
+                anchor: TerminalPoint(line: 0, column: 0),
+                head: TerminalPoint(line: 0, column: 6)
+            )) == "A你B😀C"
+        )
+        #expect(wide.selectedText(wide.wordSelection(at: TerminalPoint(line: 0, column: 2))) == "A你B😀C")
+
+        let words = TerminalEmulator(columns: 20, rows: 6)
+        words.feedString("ab 你 cd")
+        let cjk = words.wordSelection(at: TerminalPoint(line: 0, column: 4))
+        #expect(cjk.normalized.start.column == 3)
+        #expect(cjk.normalized.end.column == 4)
+        #expect(words.selectedText(cjk) == "你")
+        #expect(words.selectedText(words.wordSelection(at: TerminalPoint(line: 0, column: 0))) == "ab")
+        let wholeLine = words.wordSelection(at: TerminalPoint(line: 0, column: 2))
+        #expect(words.selectedText(wholeLine) == "ab 你 cd")
+
+        let wrapped = TerminalEmulator(columns: 20, rows: 6)
+        let xs = String(repeating: "x", count: 25)
+        wrapped.feedString(xs + "\r\nNEXT")
+        #expect(
+            wrapped.selectedText(TerminalTextSelection(
+                anchor: TerminalPoint(line: 0, column: 0),
+                head: TerminalPoint(line: 1, column: 4)
+            )) == xs
+        )
+        #expect(
+            wrapped.selectedText(TerminalTextSelection(
+                anchor: TerminalPoint(line: 0, column: 0),
+                head: TerminalPoint(line: 2, column: 3)
+            )) == xs + "\nNEXT"
+        )
+
+        let spaces = TerminalEmulator(columns: 20, rows: 6)
+        let prefix = "hello" + String(repeating: " ", count: 15)
+        spaces.feedString(prefix + "world   ")
+        #expect(
+            spaces.selectedText(TerminalTextSelection(
+                anchor: TerminalPoint(line: 0, column: 0),
+                head: TerminalPoint(line: 1, column: 19)
+            )) == prefix + "world"
+        )
+        spaces.feedString("\r\n  next  ")
+        #expect(
+            spaces.selectedText(TerminalTextSelection(
+                anchor: TerminalPoint(line: 0, column: 0),
+                head: TerminalPoint(line: 2, column: 19)
+            )) == prefix + "world\n  next"
+        )
+
+        let scrolled = TerminalEmulator(columns: 20, rows: 5)
+        for index in 0..<8 {
+            scrolled.feedString("L\(index)\r\n")
+        }
+        #expect(scrolled.selectableLineCount == 9)
+        let transcript = (0..<8).map { "L\($0)" }.joined(separator: "\n")
+        #expect(
+            scrolled.selectedText(TerminalTextSelection(
+                anchor: TerminalPoint(line: 0, column: 0),
+                head: TerminalPoint(line: 7, column: 1)
+            )) == transcript
+        )
+    }
+}
+
 // MARK: - Models Backwards-Compatibility Tests
 
 @Suite("Model Backwards Compatibility")

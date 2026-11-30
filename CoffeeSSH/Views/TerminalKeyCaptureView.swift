@@ -80,6 +80,7 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
     var acceptsInput: Bool = true
     var onText: (String) -> Void
     var onPaste: ((String) -> Void)? = nil
+    var onCopy: (() -> Void)? = nil
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onSpecialKey: (TerminalSpecialKey) -> Void
@@ -90,6 +91,7 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
         view.acceptsInput = acceptsInput
         view.onText = onText
         view.onPaste = onPaste
+        view.onCopy = onCopy
         view.onBackspace = onBackspace
         view.onReturn = onReturn
         view.onSpecialKey = onSpecialKey
@@ -108,6 +110,7 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
         uiView.acceptsInput = acceptsInput
         uiView.onText = onText
         uiView.onPaste = onPaste
+        uiView.onCopy = onCopy
         uiView.onBackspace = onBackspace
         uiView.onReturn = onReturn
         uiView.onSpecialKey = onSpecialKey
@@ -131,11 +134,14 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
     var acceptsInput: Bool = true
     var onText: ((String) -> Void)?
     var onPaste: ((String) -> Void)?
+    var onCopy: (() -> Void)?
     var onBackspace: (() -> Void)?
     var onReturn: (() -> Void)?
     var onSpecialKey: ((TerminalSpecialKey) -> Void)?
     var onRawBytes: ((Data) -> Void)?
     var onFocusChange: ((Bool) -> Void)?
+    /// Drops a second paste delivery when UIKit reports Cmd-V both as a press and as `paste(_:)`.
+    private var lastPasteUptime: TimeInterval = 0
 
     // Disable all smart text rewriting for terminal accuracy
     var autocorrectionType: UITextAutocorrectionType = .no
@@ -184,18 +190,32 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
     override func paste(_ sender: Any?) {
         guard acceptsInput else { return }
         guard let text = UIPasteboard.general.string, !text.isEmpty else { return }
-        if let onPaste {
-            onPaste(text)
-        } else {
-            onText?(text)
-        }
+        deliverPaste(text)
+    }
+
+    override func copy(_ sender: Any?) {
+        onCopy?()
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
         if action == #selector(paste(_:)) {
             return acceptsInput && UIPasteboard.general.hasStrings
         }
+        if action == #selector(copy(_:)) {
+            return onCopy != nil
+        }
         return super.canPerformAction(action, withSender: sender)
+    }
+
+    private func deliverPaste(_ text: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        if now - lastPasteUptime < 0.05 { return }
+        lastPasteUptime = now
+        if let onPaste {
+            onPaste(text)
+        } else {
+            onText?(text)
+        }
     }
 
     // Hardware keyboard support (iPad Magic Keyboard / Bluetooth keyboards)
@@ -204,6 +224,23 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
         var handled = false
         for press in presses {
             guard let key = press.key else { continue }
+
+            if key.modifierFlags.contains(.command) {
+                switch key.charactersIgnoringModifiers?.lowercased() {
+                case "c":
+                    onCopy?()
+                    handled = true
+                    continue
+                case "v":
+                    if let text = UIPasteboard.general.string, !text.isEmpty {
+                        deliverPaste(text)
+                    }
+                    handled = true
+                    continue
+                default:
+                    break
+                }
+            }
 
             // Handle Ctrl + letter on hardware keyboards
             if key.modifierFlags.contains(.control), let ch = key.charactersIgnoringModifiers.first {
@@ -254,6 +291,7 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
     var acceptsInput: Bool = true
     var onText: (String) -> Void
     var onPaste: ((String) -> Void)? = nil
+    var onCopy: (() -> Void)? = nil
     var onBackspace: () -> Void
     var onReturn: () -> Void
     var onSpecialKey: (TerminalSpecialKey) -> Void
@@ -264,6 +302,7 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
         view.acceptsInput = acceptsInput
         view.onText = onText
         view.onPaste = onPaste
+        view.onCopy = onCopy
         view.onBackspace = onBackspace
         view.onReturn = onReturn
         view.onSpecialKey = onSpecialKey
@@ -275,6 +314,7 @@ struct TerminalKeyCaptureView: NSViewRepresentable {
         nsView.acceptsInput = acceptsInput
         nsView.onText = onText
         nsView.onPaste = onPaste
+        nsView.onCopy = onCopy
         nsView.onBackspace = onBackspace
         nsView.onReturn = onReturn
         nsView.onSpecialKey = onSpecialKey
@@ -298,6 +338,7 @@ final class TerminalKeyInputNSView: NSView {
     var acceptsInput: Bool = true
     var onText: ((String) -> Void)?
     var onPaste: ((String) -> Void)?
+    var onCopy: (() -> Void)?
     var onBackspace: (() -> Void)?
     var onReturn: (() -> Void)?
     var onSpecialKey: ((TerminalSpecialKey) -> Void)?
@@ -307,17 +348,23 @@ final class TerminalKeyInputNSView: NSView {
 
     override func keyDown(with event: NSEvent) {
         guard acceptsInput else { return }
-        // Cmd+V paste support (routed through safe paste / bracketed paste handler when supplied)
-        if event.modifierFlags.contains(.command),
-           event.charactersIgnoringModifiers?.lowercased() == "v" {
-            if let pasted = ClipboardHelper.paste(), !pasted.isEmpty {
-                if let onPaste {
-                    onPaste(pasted)
-                } else {
-                    onText?(pasted)
+        if event.modifierFlags.contains(.command) {
+            switch event.charactersIgnoringModifiers?.lowercased() {
+            case "v":
+                if let pasted = ClipboardHelper.paste(), !pasted.isEmpty {
+                    if let onPaste {
+                        onPaste(pasted)
+                    } else {
+                        onText?(pasted)
+                    }
                 }
+                return
+            case "c":
+                onCopy?()
+                return
+            default:
+                break
             }
-            return
         }
 
         // Ctrl+key support

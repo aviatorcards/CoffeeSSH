@@ -57,8 +57,26 @@ struct TerminalAttributes: Hashable, Sendable {
 struct TerminalCell: Hashable, Sendable {
     var character: Character = " "
     var attributes: TerminalAttributes = .default
+    /// Second cell of a double-width glyph. Selection and rendering skip it.
+    var isWideContinuation: Bool = false
+    /// Still the blank the grid was filled with, rather than a space the host wrote.
+    var isPlaceholder: Bool = true
 
     static let blank = TerminalCell()
+}
+
+/// One screen or scrollback row. `softWrapped` means the next row is a continuation
+/// of this one (the cursor autowrapped) rather than a hard line break.
+private struct TerminalLine: Hashable, Sendable {
+    var cells: [TerminalCell]
+    var softWrapped: Bool = false
+
+    var count: Int { cells.count }
+
+    subscript(column: Int) -> TerminalCell {
+        get { cells[column] }
+        set { cells[column] = newValue }
+    }
 }
 
 struct RenderedTerminalLine: Identifiable {
@@ -83,12 +101,12 @@ final class TerminalEmulator {
     private(set) var windowTitle: String = ""
     private(set) var isUsingAlternateScreen: Bool = false
 
-    private var grid: [[TerminalCell]]
-    private var scrollback: [[TerminalCell]] = []
+    private var grid: [TerminalLine]
+    private var scrollback: [TerminalLine] = []
     private let maxScrollbackLines = 1_500
 
     // Saved primary screen when switching to alternate screen (`CSI ?1049h`)
-    private var savedPrimaryGrid: [[TerminalCell]]?
+    private var savedPrimaryGrid: [TerminalLine]?
     private var savedPrimaryCursor: (row: Int, col: Int) = (0, 0)
 
     // Saved cursor (`ESC 7` / `ESC 8` / `CSI s` / `CSI u`)
@@ -141,6 +159,7 @@ final class TerminalEmulator {
             for c in 0..<copyCols {
                 newGrid[r][c] = grid[r][c]
             }
+            newGrid[r].softWrapped = grid[r].softWrapped
         }
 
         grid = newGrid
@@ -239,33 +258,20 @@ final class TerminalEmulator {
                 result.append(
                     RenderedTerminalLine(
                         id: idx,
-                        attributed: buildAttributedLine(line, theme: theme, fontSize: fontSize, cursorCol: nil)
+                        attributed: buildAttributedLine(line.cells, theme: theme, fontSize: fontSize, cursorCol: nil)
                     )
                 )
             }
         }
 
-        // Trim trailing completely empty rows below cursor in primary mode for cleaner mobile scrolling
-        let maxVisibleRow: Int
-        if isUsingAlternateScreen {
-            maxVisibleRow = rows - 1
-        } else {
-            var lastNonEmpty = cursorRow
-            for r in stride(from: rows - 1, through: 0, by: -1) {
-                if grid[r].contains(where: { $0.character != " " || $0.attributes.background != .defaultBackground }) {
-                    lastNonEmpty = max(lastNonEmpty, r)
-                    break
-                }
-            }
-            maxVisibleRow = min(rows - 1, lastNonEmpty)
-        }
+        let maxVisibleRow = lastRenderedGridRow()
 
         for r in 0...maxVisibleRow {
             let activeCursorCol = (showCursor && cursorVisible && r == cursorRow) ? cursorCol : nil
             result.append(
                 RenderedTerminalLine(
                     id: totalScrollback + r,
-                    attributed: buildAttributedLine(grid[r], theme: theme, fontSize: fontSize, cursorCol: activeCursorCol)
+                    attributed: buildAttributedLine(grid[r].cells, theme: theme, fontSize: fontSize, cursorCol: activeCursorCol)
                 )
             )
         }
@@ -277,11 +283,11 @@ final class TerminalEmulator {
         var lines: [String] = []
         if !isUsingAlternateScreen {
             for row in scrollback {
-                lines.append(rowToTrimmedString(row))
+                lines.append(rowToTrimmedString(row.cells))
             }
         }
         for row in grid {
-            lines.append(rowToTrimmedString(row))
+            lines.append(rowToTrimmedString(row.cells))
         }
         while lines.last?.isEmpty == true {
             lines.removeLast()
@@ -290,11 +296,61 @@ final class TerminalEmulator {
     }
 
     private func rowToTrimmedString(_ row: [TerminalCell]) -> String {
-        var chars = row.map(\.character)
+        var chars: [Character] = []
+        chars.reserveCapacity(row.count)
+        for cell in row where !cell.isWideContinuation {
+            chars.append(cell.character)
+        }
         while chars.last == " " {
             chars.removeLast()
         }
         return String(chars)
+    }
+
+    // MARK: - Selection
+
+    /// Rows a selection can address, in the same order as `renderedLines`.
+    var selectableLineCount: Int { selectableLines().count }
+
+    func selectedText(_ selection: TerminalTextSelection) -> String {
+        TerminalSelectionText.string(lines: selectableLines(), selection: selection)
+    }
+
+    func wordSelection(at point: TerminalPoint) -> TerminalTextSelection {
+        TerminalSelectionText.wordSelection(lines: selectableLines(), at: point)
+    }
+
+    private func selectableLines() -> [TerminalSelectableLine] {
+        var lines: [TerminalSelectableLine] = []
+        if !isUsingAlternateScreen {
+            lines.reserveCapacity(scrollback.count + rows)
+            for line in scrollback {
+                lines.append(TerminalSelectableLine(cells: line.cells, softWrapped: line.softWrapped))
+            }
+        }
+        let lastRow = lastRenderedGridRow()
+        for row in 0...lastRow {
+            lines.append(TerminalSelectableLine(cells: grid[row].cells, softWrapped: grid[row].softWrapped))
+        }
+        return lines
+    }
+
+    /// Last grid row included in the on-screen transcript. Keeps the cursor row even
+    /// when it is still blank, matching `renderedLines`.
+    private func lastRenderedGridRow() -> Int {
+        if isUsingAlternateScreen { return rows - 1 }
+        var lastNonEmpty = cursorRow
+        for row in stride(from: rows - 1, through: 0, by: -1) {
+            let hasContent = grid[row].cells.contains { cell in
+                !cell.isWideContinuation
+                    && (cell.character != " " || cell.attributes.background != .defaultBackground)
+            }
+            if hasContent {
+                lastNonEmpty = max(lastNonEmpty, row)
+                break
+            }
+        }
+        return min(rows - 1, lastNonEmpty)
     }
 
     private func buildAttributedLine(
@@ -328,6 +384,10 @@ final class TerminalEmulator {
         var runStart = 0
 
         while runStart < effectiveLength {
+            if row[runStart].isWideContinuation {
+                runStart += 1
+                continue
+            }
             let isCursorRun = (cursorCol == runStart)
             let baseAttrs = row[runStart].attributes
             var runEnd = runStart + 1
@@ -338,7 +398,7 @@ final class TerminalEmulator {
                 }
             }
 
-            let segmentChars = row[runStart..<runEnd].map(\.character)
+            let segmentChars = row[runStart..<runEnd].filter { !$0.isWideContinuation }.map(\.character)
             var segment = AttributedString(String(segmentChars))
 
             var fg = baseAttrs.foreground.resolve(theme: theme, isForeground: true)
@@ -551,7 +611,7 @@ final class TerminalEmulator {
         case "X": // Erase Characters
             let count = param(0, default: 1)
             for c in cursorCol ..< min(columns, cursorCol + count) {
-                grid[cursorRow][c] = blankCell()
+                eraseCell(row: cursorRow, col: c)
             }
         case "S": // Scroll Up
             scrollUp(lines: param(0, default: 1))
@@ -690,12 +750,72 @@ final class TerminalEmulator {
     // MARK: - Grid Operations
 
     private func putCharacter(_ char: Character) {
-        if cursorCol >= columns {
+        let width = TerminalDisplayWidth.columns(for: char)
+        if width <= 0 {
+            attachCombiningMark(char)
+            return
+        }
+        if cursorCol >= columns || cursorCol + width > columns {
+            // The next glyph does not fit. Mark a soft wrap so selection joins
+            // this row to the next one instead of inserting a newline.
+            grid[cursorRow].softWrapped = true
             cursorCol = 0
             lineFeed()
         }
-        grid[cursorRow][cursorCol] = TerminalCell(character: char, attributes: currentAttributes)
-        cursorCol += 1
+        if cursorCol < columns, grid[cursorRow][cursorCol].isWideContinuation, cursorCol > 0 {
+            cursorCol -= 1
+        }
+        clearWidePartner(row: cursorRow, col: cursorCol)
+        if width == 2, cursorCol + 1 < columns {
+            clearWidePartner(row: cursorRow, col: cursorCol + 1)
+        }
+        grid[cursorRow][cursorCol] = TerminalCell(
+            character: char,
+            attributes: currentAttributes,
+            isWideContinuation: false,
+            isPlaceholder: false
+        )
+        if width == 2, cursorCol + 1 < columns {
+            grid[cursorRow][cursorCol + 1] = TerminalCell(
+                character: " ",
+                attributes: currentAttributes,
+                isWideContinuation: true,
+                isPlaceholder: false
+            )
+        }
+        cursorCol += width
+    }
+
+    private func attachCombiningMark(_ mark: Character) {
+        var column = cursorCol - 1
+        guard column >= 0 else { return }
+        if grid[cursorRow][column].isWideContinuation, column > 0 {
+            column -= 1
+        }
+        var cell = grid[cursorRow][column]
+        guard !cell.isPlaceholder else { return }
+        cell.character = Character(String(cell.character) + String(mark))
+        grid[cursorRow][column] = cell
+    }
+
+    /// Clears the other half of a wide glyph so a later write cannot leave a stale spacer.
+    private func clearWidePartner(row: Int, col: Int) {
+        guard col >= 0, col < columns else { return }
+        let cell = grid[row][col]
+        if cell.isWideContinuation, col > 0 {
+            grid[row][col - 1] = blankCell()
+            grid[row][col] = blankCell()
+        } else if col + 1 < columns, grid[row][col + 1].isWideContinuation, !cell.isWideContinuation {
+            grid[row][col + 1] = blankCell()
+            grid[row][col] = blankCell()
+        }
+    }
+
+    private func eraseCell(row: Int, col: Int) {
+        clearWidePartner(row: row, col: col)
+        if col >= 0, col < columns {
+            grid[row][col] = blankCell()
+        }
     }
 
     private func lineFeed() {
@@ -724,7 +844,7 @@ final class TerminalEmulator {
                     scrollback.removeFirst(scrollback.count - maxScrollbackLines)
                 }
             }
-            grid.insert(Array(repeating: blankCell(), count: columns), at: scrollBottom)
+            grid.insert(blankLine(), at: scrollBottom)
         }
     }
 
@@ -732,7 +852,7 @@ final class TerminalEmulator {
         let count = max(1, min(lines, scrollBottom - scrollTop + 1))
         for _ in 0..<count {
             grid.remove(at: scrollBottom)
-            grid.insert(Array(repeating: blankCell(), count: columns), at: scrollTop)
+            grid.insert(blankLine(), at: scrollTop)
         }
     }
 
@@ -742,12 +862,12 @@ final class TerminalEmulator {
             eraseLine(mode: 0)
             if cursorRow + 1 < rows {
                 for r in (cursorRow + 1)..<rows {
-                    grid[r] = Array(repeating: blankCell(), count: columns)
+                    grid[r] = blankLine()
                 }
             }
         case 1: // Start of screen to cursor
             for r in 0..<cursorRow {
-                grid[r] = Array(repeating: blankCell(), count: columns)
+                grid[r] = blankLine()
             }
             eraseLine(mode: 1)
         case 2: // Entire visible screen
@@ -763,11 +883,11 @@ final class TerminalEmulator {
     private func eraseLine(mode: Int) {
         switch mode {
         case 0:
-            for c in cursorCol..<columns { grid[cursorRow][c] = blankCell() }
+            for c in cursorCol..<columns { eraseCell(row: cursorRow, col: c) }
         case 1:
-            for c in 0...min(cursorCol, columns - 1) { grid[cursorRow][c] = blankCell() }
+            for c in 0...min(cursorCol, columns - 1) { eraseCell(row: cursorRow, col: c) }
         case 2:
-            grid[cursorRow] = Array(repeating: blankCell(), count: columns)
+            grid[cursorRow] = blankLine()
         default:
             break
         }
@@ -778,7 +898,7 @@ final class TerminalEmulator {
         let n = min(count, scrollBottom - cursorRow + 1)
         for _ in 0..<n {
             grid.remove(at: scrollBottom)
-            grid.insert(Array(repeating: blankCell(), count: columns), at: cursorRow)
+            grid.insert(blankLine(), at: cursorRow)
         }
     }
 
@@ -787,7 +907,7 @@ final class TerminalEmulator {
         let n = min(count, scrollBottom - cursorRow + 1)
         for _ in 0..<n {
             grid.remove(at: cursorRow)
-            grid.insert(Array(repeating: blankCell(), count: columns), at: scrollBottom)
+            grid.insert(blankLine(), at: scrollBottom)
         }
     }
 
@@ -795,8 +915,8 @@ final class TerminalEmulator {
         let n = min(count, columns - cursorCol)
         guard n > 0 else { return }
         for _ in 0..<n {
-            grid[cursorRow].removeLast()
-            grid[cursorRow].insert(blankCell(), at: cursorCol)
+            grid[cursorRow].cells.removeLast()
+            grid[cursorRow].cells.insert(blankCell(), at: cursorCol)
         }
     }
 
@@ -804,8 +924,8 @@ final class TerminalEmulator {
         let n = min(count, columns - cursorCol)
         guard n > 0 else { return }
         for _ in 0..<n {
-            grid[cursorRow].remove(at: cursorCol)
-            grid[cursorRow].append(blankCell())
+            grid[cursorRow].cells.remove(at: cursorCol)
+            grid[cursorRow].cells.append(blankCell())
         }
     }
 
@@ -833,6 +953,7 @@ final class TerminalEmulator {
                     for c in 0..<min(oldCols, columns) {
                         resized[r][c] = grid[r][c]
                     }
+                    resized[r].softWrapped = grid[r].softWrapped
                 }
                 grid = resized
             }
@@ -846,11 +967,21 @@ final class TerminalEmulator {
     }
 
     private func blankCell() -> TerminalCell {
-        TerminalCell(character: " ", attributes: TerminalAttributes(background: currentAttributes.background))
+        TerminalCell(
+            character: " ",
+            attributes: TerminalAttributes(background: currentAttributes.background),
+            isWideContinuation: false,
+            isPlaceholder: true
+        )
     }
 
-    private static func makeBlankGrid(columns: Int, rows: Int, template: TerminalCell? = nil) -> [[TerminalCell]] {
-        Array(repeating: Array(repeating: template ?? .blank, count: columns), count: rows)
+    private func blankLine() -> TerminalLine {
+        TerminalLine(cells: Array(repeating: blankCell(), count: columns), softWrapped: false)
+    }
+
+    private static func makeBlankGrid(columns: Int, rows: Int, template: TerminalCell? = nil) -> [TerminalLine] {
+        let line = TerminalLine(cells: Array(repeating: template ?? .blank, count: columns), softWrapped: false)
+        return Array(repeating: line, count: rows)
     }
 
     private func utf8SequenceLength(leadByte: UInt8) -> Int {

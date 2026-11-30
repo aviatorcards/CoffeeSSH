@@ -2,12 +2,13 @@ import SwiftUI
 
 /// Two-row hardware-style extended terminal accessory keyboard bar.
 /// Row 1: Esc | / | | | \ | Home | ↑ | End | PgUp | Fn  (switches to F1–F10 when Fn is active)
-/// Row 2: Tab | Ctrl | Alt | ← | ↓ | → | PgDn | [Hide Keyboard]
+/// Row 2: Tab | Ctrl | Alt | ← | ↓ | → | PgDn | Paste | [Hide Keyboard]
 struct CoffeeSSHKeyboardBar: View {
     @Bindable var session: TerminalSession
     let enableHaptics: Bool
     let isKeyboardVisible: Bool
     let onToggleKeyboard: () -> Void
+    var onPaste: () -> Void = {}
 
     private let row1Standard: [TerminalSpecialKey] = [
         .esc, .slash, .pipe, .backslash, .home, .up, .end, .pgUp, .fn
@@ -65,6 +66,24 @@ struct CoffeeSSHKeyboardBar: View {
                         session.sendSpecialKey(key)
                     }
                 }
+
+                Button {
+                    HapticsHelper.lightImpact(enabled: enableHaptics)
+                    onPaste()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 13, weight: .semibold))
+                        .frame(maxWidth: .infinity, minHeight: 34)
+                        .background(Color(white: 0.22))
+                        .foregroundStyle(.white)
+                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                        )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Paste")
 
                 Button {
                     HapticsHelper.lightImpact(enabled: enableHaptics)
