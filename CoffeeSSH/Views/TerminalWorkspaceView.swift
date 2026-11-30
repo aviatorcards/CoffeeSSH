@@ -106,8 +106,7 @@ struct TerminalWorkspaceView: View {
                             .font(.system(size: 12, weight: .semibold, design: .monospaced))
                             .padding(.horizontal, 10)
                             .padding(.vertical, 5)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
+                            .modifier(FloatingGlassCapsule())
                             .padding(10)
                     }
 
@@ -117,8 +116,7 @@ struct TerminalWorkspaceView: View {
                             .font(.caption.weight(.semibold))
                             .padding(.horizontal, 12)
                             .padding(.vertical, 6)
-                            .background(.ultraThinMaterial)
-                            .clipShape(Capsule())
+                            .modifier(FloatingGlassCapsule())
                             .padding(10)
                             .transition(.opacity)
                     }
@@ -152,9 +150,7 @@ struct TerminalWorkspaceView: View {
             .navigationTitle(session.displayTitle)
             #if os(iOS)
             .navigationBarTitleDisplayMode(.inline)
-            .toolbarBackground(theme.background.color, for: .navigationBar)
-            .toolbarBackground(.visible, for: .navigationBar)
-            .toolbarColorScheme(theme.isDark ? .dark : .light, for: .navigationBar)
+            .modifier(TerminalToolbarMaterial(background: theme.background.color, isDark: theme.isDark))
             #endif
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -329,39 +325,49 @@ struct TerminalWorkspaceView: View {
 
     private func sessionTabStrip(activeSession: TerminalSession) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 6) {
-                ForEach(sessionManager.sessions) { item in
-                    let isSelected = item.id == activeSession.id
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(item.state.indicatorColor)
-                            .frame(width: 7, height: 7)
-                        Text(item.connection.name)
-                            .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                            .lineLimit(1)
-                        Button {
-                            sessionManager.closeSession(item)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundStyle(.secondary)
-                        }
-                        .buttonStyle(.plain)
+            Group {
+                if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+                    GlassControlGroup(spacing: 6) {
+                        sessionChips(activeSession: activeSession)
                     }
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(isSelected ? Color.white.opacity(0.18) : Color.white.opacity(0.06))
-                    .foregroundStyle(.white)
-                    .clipShape(Capsule())
-                    .onTapGesture {
-                        sessionManager.focusSession(item)
-                    }
+                } else {
+                    sessionChips(activeSession: activeSession)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
         }
-        .background(Color.black.opacity(0.35))
+        .modifier(LegacyBarBackground(color: Color.black.opacity(0.35)))
+    }
+
+    private func sessionChips(activeSession: TerminalSession) -> some View {
+        HStack(spacing: 6) {
+            ForEach(sessionManager.sessions) { item in
+                let isSelected = item.id == activeSession.id
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(item.state.indicatorColor)
+                        .frame(width: 7, height: 7)
+                    Text(item.connection.name)
+                        .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
+                        .lineLimit(1)
+                    Button {
+                        sessionManager.closeSession(item)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .modifier(AdaptiveCapsuleChrome(prominent: isSelected))
+                .onTapGesture {
+                    sessionManager.focusSession(item)
+                }
+            }
+        }
     }
 
     private func connectionStatusBanner(for session: TerminalSession) -> some View {
@@ -398,27 +404,55 @@ struct TerminalWorkspaceView: View {
 
     private func snippetsStrip(for session: TerminalSession) -> some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 7) {
-                ForEach(store.snippets) { snippet in
-                    Button {
-                        HapticsHelper.lightImpact(enabled: store.settings.enableHaptics)
-                        session.sendSnippet(snippet)
-                    } label: {
-                        Text(snippet.title)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.white.opacity(0.12))
-                            .foregroundStyle(.white)
-                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            Group {
+                if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+                    GlassControlGroup(spacing: 7) {
+                        snippetChips(for: session)
                     }
-                    .buttonStyle(.plain)
+                } else {
+                    snippetChips(for: session)
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 7)
         }
-        .background(Color.black.opacity(0.25))
+        .modifier(LegacyBarBackground(color: Color.black.opacity(0.25)))
+    }
+
+    private func snippetChips(for session: TerminalSession) -> some View {
+        HStack(spacing: 7) {
+            ForEach(store.snippets) { snippet in
+                snippetButton(snippet, session: session)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func snippetButton(_ snippet: SSHSnippet, session: TerminalSession) -> some View {
+        let label = Text(snippet.title)
+            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+        if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+            Button {
+                HapticsHelper.lightImpact(enabled: store.settings.enableHaptics)
+                session.sendSnippet(snippet)
+            } label: {
+                label
+            }
+            .buttonStyle(.glass)
+        } else {
+            Button {
+                HapticsHelper.lightImpact(enabled: store.settings.enableHaptics)
+                session.sendSnippet(snippet)
+            } label: {
+                label
+                    .background(Color.white.opacity(0.12))
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
     }
 
     private func terminalCanvas(for session: TerminalSession) -> some View {
@@ -562,7 +596,7 @@ struct TerminalWorkspaceView: View {
 
             TextField("Compose command...", text: $composeText)
                 .font(.system(size: 14, design: .monospaced))
-                .foregroundStyle(.white)
+                .foregroundStyle(TerminalChrome.usesSystemGlass ? Color.primary : Color.white)
                 .autocorrectionDisabled()
                 #if os(iOS)
                 .textInputAutocapitalization(.never)
@@ -583,7 +617,7 @@ struct TerminalWorkspaceView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color.black.opacity(0.45))
+        .modifier(ComposeBarChrome())
     }
 
     private var emptySessionsView: some View {
