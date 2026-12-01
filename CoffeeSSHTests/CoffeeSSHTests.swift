@@ -792,3 +792,45 @@ struct ModelBackwardsCompatibilityTests {
         #expect(decoded.keyRequiresBiometrics == false)
     }
 }
+
+@Suite("Accessory Key Labels")
+@MainActor
+struct AccessoryKeyLabelTests {
+    @Test("Caps use the full word, and slash, pipe, and backslash still send those characters")
+    func fullWordsAndWireLabels() {
+        let titles: [TerminalSpecialKey: String] = [
+            .esc: "Esc",
+            .slash: "/",
+            .pipe: "|",
+            .backslash: "\\",
+            .home: "Home",
+            .end: "End",
+            .pgUp: "PgUp",
+            .pgDn: "PgDn",
+            .fn: "Fn",
+            .tab: "Tab",
+            .ctrl: "Ctrl",
+            .alt: "Alt",
+            .f1: "F1",
+            .f10: "F10"
+        ]
+        for (key, title) in titles {
+            #expect(key.accessoryTitle == title)
+            #expect(key.accessorySymbolName == nil)
+            #expect(!key.accessoryTitle.contains("…"))
+            #expect(key.accessoryTitle.count <= 4)
+        }
+        #expect(TerminalSpecialKey.up.accessorySymbolName == "arrow.up")
+        #expect(TerminalSpecialKey.down.accessorySymbolName == "arrow.down")
+        #expect(TerminalSpecialKey.left.accessorySymbolName == "arrow.left")
+        #expect(TerminalSpecialKey.right.accessorySymbolName == "arrow.right")
+        #expect(TerminalSpecialKey.up.accessoryAccessibilityLabel == "Up")
+        #expect(TerminalSpecialKey.pgUp.accessoryAccessibilityLabel == "Page Up")
+        #expect(TerminalSpecialKey.pgDn.accessoryAccessibilityLabel == "Page Down")
+        #expect(TerminalSpecialKey.ctrl.accessoryAccessibilityLabel == "Control")
+        #expect(TerminalSpecialKey.alt.accessoryAccessibilityLabel == "Option")
+        #expect(TerminalSpecialKey.slash.rawValue == "/")
+        #expect(TerminalSpecialKey.pipe.rawValue == "|")
+        #expect(TerminalSpecialKey.backslash.rawValue == "\\")
+    }
+}
