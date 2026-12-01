@@ -23,15 +23,31 @@ struct CoffeeSSHKeyboardBar: View {
     ]
 
     var body: some View {
+        if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+            GlassControlGroup {
+                keyRows
+            }
+            .padding(.horizontal, 5)
+            .padding(.vertical, 5)
+        } else {
+            keyRows
+                .padding(.horizontal, 5)
+                .padding(.vertical, 5)
+                .background(Color(white: 0.11))
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.12))
+                        .frame(height: 0.5)
+                }
+        }
+    }
+
+    private var keyRows: some View {
         VStack(spacing: 4) {
-            // Row 1 (Standard symbols/navigation OR F1-F10 when Fn is toggled)
             HStack(spacing: 4) {
                 if session.isFnActive {
                     ForEach(row1FunctionKeys) { key in
-                        TerminalKeyCap(
-                            title: key.rawValue,
-                            isActive: false
-                        ) {
+                        TerminalKeyCap(title: key.rawValue, isActive: false) {
                             HapticsHelper.lightImpact(enabled: enableHaptics)
                             session.sendSpecialKey(key)
                             session.isFnActive = false
@@ -54,7 +70,6 @@ struct CoffeeSSHKeyboardBar: View {
                 }
             }
 
-            // Row 2 (Modifiers + Arrow Keys + Dismiss/Show Keyboard)
             HStack(spacing: 4) {
                 ForEach(row2Keys) { key in
                     TerminalKeyCap(
@@ -67,50 +82,19 @@ struct CoffeeSSHKeyboardBar: View {
                     }
                 }
 
-                Button {
+                TerminalIconKey(systemImage: "doc.on.clipboard", accessibilityLabel: "Paste") {
                     HapticsHelper.lightImpact(enabled: enableHaptics)
                     onPaste()
-                } label: {
-                    Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .background(Color(white: 0.22))
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                        )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Paste")
 
-                Button {
+                TerminalIconKey(
+                    systemImage: isKeyboardVisible ? "keyboard.chevron.compact.down" : "keyboard",
+                    accessibilityLabel: isKeyboardVisible ? "Hide keyboard" : "Show keyboard"
+                ) {
                     HapticsHelper.lightImpact(enabled: enableHaptics)
                     onToggleKeyboard()
-                } label: {
-                    Image(systemName: isKeyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-                        .font(.system(size: 13, weight: .semibold))
-                        .frame(maxWidth: .infinity, minHeight: 34)
-                        .background(Color(white: 0.22))
-                        .foregroundStyle(.white)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
-                        )
                 }
-                .buttonStyle(.plain)
-                .accessibilityLabel(isKeyboardVisible ? "Hide keyboard" : "Show keyboard")
             }
-        }
-        .padding(.horizontal, 5)
-        .padding(.vertical, 5)
-        .background(Color(white: 0.11))
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(Color.white.opacity(0.12))
-                .frame(height: 0.5)
         }
     }
 }
@@ -121,12 +105,28 @@ private struct TerminalKeyCap: View {
     let action: () -> Void
 
     var body: some View {
+        if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+            glassButton
+        } else {
+            classicButton
+        }
+    }
+
+    @available(iOS 26.0, macOS 26.0, visionOS 26.0, *)
+    @ViewBuilder
+    private var glassButton: some View {
+        if isActive {
+            Button(action: action) { titleLabel }
+                .buttonStyle(.glassProminent)
+        } else {
+            Button(action: action) { titleLabel }
+                .buttonStyle(.glass)
+        }
+    }
+
+    private var classicButton: some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold, design: .monospaced))
-                .lineLimit(1)
-                .minimumScaleFactor(0.65)
-                .frame(maxWidth: .infinity, minHeight: 34)
+            titleLabel
                 .background(isActive ? Color.accentColor : Color(white: 0.24))
                 .foregroundStyle(isActive ? Color.white : Color(white: 0.92))
                 .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
@@ -136,5 +136,46 @@ private struct TerminalKeyCap: View {
                 )
         }
         .buttonStyle(.plain)
+    }
+
+    private var titleLabel: some View {
+        Text(title)
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
+            .lineLimit(1)
+            .minimumScaleFactor(0.65)
+            .frame(maxWidth: .infinity, minHeight: 34)
+    }
+}
+
+private struct TerminalIconKey: View {
+    let systemImage: String
+    let accessibilityLabel: String
+    let action: () -> Void
+
+    var body: some View {
+        if #available(iOS 26.0, macOS 26.0, visionOS 26.0, *) {
+            Button(action: action) { icon }
+                .buttonStyle(.glass)
+                .accessibilityLabel(accessibilityLabel)
+        } else {
+            Button(action: action) {
+                icon
+                    .background(Color(white: 0.22))
+                    .foregroundStyle(.white)
+                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .stroke(Color.white.opacity(0.12), lineWidth: 0.5)
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilityLabel)
+        }
+    }
+
+    private var icon: some View {
+        Image(systemName: systemImage)
+            .font(.system(size: 13, weight: .semibold))
+            .frame(maxWidth: .infinity, minHeight: 34)
     }
 }
