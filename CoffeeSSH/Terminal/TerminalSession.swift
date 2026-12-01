@@ -90,6 +90,43 @@ enum TerminalSpecialKey: String, CaseIterable, Identifiable, Sendable {
     case f10 = "F10"
 
     var id: String { rawValue }
+
+    /// Face shown on the accessory bar. `rawValue` stays the wire label: `/`, `|`, and `\` are sent as typed.
+    var accessorySymbolName: String? {
+        switch self {
+        case .up: return "arrow.up"
+        case .down: return "arrow.down"
+        case .left: return "arrow.left"
+        case .right: return "arrow.right"
+        default: return nil
+        }
+    }
+
+    /// Short word for the key cap. Arrows use a symbol instead, so this is not shown for them.
+    var accessoryTitle: String { rawValue }
+
+    var accessoryAccessibilityLabel: String {
+        switch self {
+        case .esc: return "Escape"
+        case .slash: return "Slash"
+        case .pipe: return "Pipe"
+        case .backslash: return "Backslash"
+        case .home: return "Home"
+        case .up: return "Up"
+        case .end: return "End"
+        case .pgUp: return "Page Up"
+        case .fn: return "Function"
+        case .tab: return "Tab"
+        case .ctrl: return "Control"
+        case .alt: return "Option"
+        case .left: return "Left"
+        case .down: return "Down"
+        case .right: return "Right"
+        case .pgDn: return "Page Down"
+        case .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10:
+            return rawValue
+        }
+    }
 }
 
 // MARK: - Live Terminal Session
