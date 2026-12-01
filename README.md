@@ -17,7 +17,8 @@ A SwiftUI SSH-2 and SFTP client for iOS, iPadOS, macOS, and visionOS. The SSH tr
 ### VT100 / ANSI Terminal Workspace
 - **Terminal Emulator**: Stateful ANSI / VT100 / `xterm-256color` screen buffer with 1,500-line scrollback, 2D cursor positioning, scroll regions, alternate screen buffer (`vim`, `htop`, `nano`), and 16 / 256 / 24-bit TrueColor SGR styling.
 - **Multi-Session Support**: Run and switch between multiple concurrent SSH sessions, or launch ad-hoc connections via Quick Connect (`user@host:port`).
-- **Extended Accessory Keyboard Bar**: Two-row hardware-style bar with `Esc`, `/`, `|`, `\`, `Home`, `End`, `PgUp`, `PgDn`, arrow keys, `Tab`, sticky `Ctrl` / `Alt` modifiers, and an `Fn` toggle for `F1`–`F10`.
+- **Extended Accessory Keyboard Bar**: Two-row hardware-style bar with `Esc`, `/`, `|`, `\`, `Home`, `End`, `PgUp`, `PgDn`, arrow keys, `Tab`, sticky `Ctrl` / `Alt` modifiers, an `Fn` toggle for `F1`–`F10`, and Paste.
+- **Text selection**: Long-press a word in the terminal, including scrollback, then drag or use the handles to extend the selection. Copy from the edit menu or with ⌘C. Copied terminal text stays on the local clipboard and expires after 60 seconds. Paste from that edit menu, ⌘V, or the Paste key. Pastes still go through bracketed paste, escape stripping, and the multi-line confirmation prompt.
 - **Ergonomics**: Pinch-to-zoom font scaling with live column/row readout, collapsible command snippets bar, compose bar, haptic feedback, and optional screen-awake mode.
 - **Paste safety**: When the remote side enables bracketed paste (DEC private mode 2004), pasted text is wrapped in `ESC [ 200 ~` … `ESC [ 201 ~` and every ESC / C1 CSI byte is removed from the body so a nested sequence cannot end the paste early. Multi-line pastes and pastes that contain control characters ask for confirmation first.
 - **8 Built-in Color Themes**: Solarized Dark, Tokyo Night, Dracula, Monokai, Gruvbox Dark, Solarized Light, Classic Green CRT, and Amber CRT (configurable globally or per host).
@@ -58,12 +59,14 @@ CoffeeSSH/
 │   └── SSHStore.swift                # @Observable store, Ed25519 / Secure Enclave key generation, known-host checks
 ├── Terminal/
 │   ├── TerminalEmulator.swift        # VT100/ANSI/xterm-256color escape parser & screen buffer
+│   ├── TerminalSelection.swift       # Selection ranges, wide glyphs, and copy-out text
 │   ├── TerminalSession.swift         # Live SSH / Demo session state, prompts, and input handling
 │   ├── SessionManager.swift          # Multi-session lifecycle and active tab management
 │   └── DemoShellSession.swift        # Interactive local sandbox shell for offline testing
 └── Views/
     ├── DashboardView.swift           # Main tabs: Connections, Identities, Snippets, Settings
     ├── TerminalWorkspaceView.swift   # Full-screen multi-session terminal canvas & controls
+    ├── TerminalSelectionOverlay.swift # Selection handles, edit menu, and pinch forwarding
     ├── TerminalKeyCaptureView.swift  # Native UIKit/AppKit zero-lag keyboard input bridge
     ├── CoffeeSSHKeyboardBar.swift    # Two-row extended accessory keyboard bar
     ├── SFTPBrowserView.swift         # Remote SFTP file browser, transfers, and text editor
