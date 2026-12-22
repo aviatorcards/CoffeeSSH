@@ -78,6 +78,7 @@ enum HapticsHelper {
 struct TerminalKeyCaptureView: UIViewRepresentable {
     @Binding var isFocused: Bool
     var acceptsInput: Bool = true
+    var isDarkTheme: Bool = true
     var onText: (String) -> Void
     var onPaste: ((String) -> Void)? = nil
     var onCopy: (() -> Void)? = nil
@@ -89,6 +90,7 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
     func makeUIView(context: Context) -> TerminalKeyInputUIView {
         let view = TerminalKeyInputUIView()
         view.acceptsInput = acceptsInput
+        view.keyboardAppearance = isDarkTheme ? .dark : .light
         view.onText = onText
         view.onPaste = onPaste
         view.onCopy = onCopy
@@ -108,6 +110,13 @@ struct TerminalKeyCaptureView: UIViewRepresentable {
 
     func updateUIView(_ uiView: TerminalKeyInputUIView, context: Context) {
         uiView.acceptsInput = acceptsInput
+        let targetAppearance: UIKeyboardAppearance = isDarkTheme ? .dark : .light
+        if uiView.keyboardAppearance != targetAppearance {
+            uiView.keyboardAppearance = targetAppearance
+            if uiView.isFirstResponder {
+                uiView.reloadInputViews()
+            }
+        }
         uiView.onText = onText
         uiView.onPaste = onPaste
         uiView.onCopy = onCopy
@@ -226,7 +235,7 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
             guard let key = press.key else { continue }
 
             if key.modifierFlags.contains(.command) {
-                switch key.charactersIgnoringModifiers?.lowercased() {
+                switch key.charactersIgnoringModifiers.lowercased() {
                 case "c":
                     onCopy?()
                     handled = true
@@ -289,6 +298,7 @@ final class TerminalKeyInputUIView: UIView, UIKeyInput, UITextInputTraits {
 struct TerminalKeyCaptureView: NSViewRepresentable {
     @Binding var isFocused: Bool
     var acceptsInput: Bool = true
+    var isDarkTheme: Bool = true
     var onText: (String) -> Void
     var onPaste: ((String) -> Void)? = nil
     var onCopy: (() -> Void)? = nil

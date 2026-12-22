@@ -19,7 +19,7 @@ struct CoffeeSSHKeyboardBar: View {
     var onPaste: () -> Void = {}
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.accessibilityContrast) private var accessibilityContrast
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let symbolRow: [TerminalSpecialKey] = [
         .esc, .slash, .pipe, .backslash, .tab, .fn
@@ -149,7 +149,7 @@ struct CoffeeSSHKeyboardBar: View {
             isActive: isActive,
             isDarkTheme: session.theme.isDark,
             fillsRow: fillsRow,
-            increaseContrast: accessibilityContrast == .increased,
+            increaseContrast: colorSchemeContrast == .increased,
             action: { press(key) }
         )
     }
@@ -168,7 +168,7 @@ struct CoffeeSSHKeyboardBar: View {
             isActive: isActive,
             isDarkTheme: session.theme.isDark,
             fillsRow: fillsRow,
-            increaseContrast: accessibilityContrast == .increased,
+            increaseContrast: colorSchemeContrast == .increased,
             action: action
         )
     }

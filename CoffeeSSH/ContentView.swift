@@ -450,9 +450,14 @@ private struct AppSecurityShieldAnchor: NSViewRepresentable {
 
 struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.colorScheme) private var systemColorScheme
     @State private var store = SSHStore()
     @State private var sessionManager = SessionManager()
     @State private var lockManager = AppSecurityLockManager()
+
+    private var effectiveColorScheme: ColorScheme {
+        store.settings.appAppearance.effectiveColorScheme(system: systemColorScheme)
+    }
 
     private var shouldShowShield: Bool {
         if lockManager.isLocked { return true }
@@ -484,11 +489,18 @@ struct ContentView: View {
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
             }
+            .preferredColorScheme(store.settings.appAppearance.preferredColorScheme)
             .onAppear {
                 lockManager.handleAppear(requireLock: store.settings.requireBiometricAppLock)
             }
             .onChange(of: scenePhase) { _, newPhase in
                 lockManager.handleScenePhaseChange(newPhase, requireLock: store.settings.requireBiometricAppLock)
+            }
+            .onChange(of: effectiveColorScheme) { _, newScheme in
+                sessionManager.syncThemes(for: newScheme)
+            }
+            .onChange(of: store.settings) { _, _ in
+                sessionManager.syncThemes(for: effectiveColorScheme)
             }
     }
 
@@ -500,6 +512,7 @@ struct ContentView: View {
             .fullScreenCover(isPresented: $sessionManager.isPresentingTerminal) {
                 TerminalWorkspaceView(store: store, sessionManager: sessionManager)
                     .environment(\.isAppLocked, lockManager.isLocked)
+                    .preferredColorScheme(store.settings.appAppearance.preferredColorScheme)
             }
         #else
         Group {

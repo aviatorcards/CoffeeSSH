@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import SwiftUI
 import Testing
 @testable import CoffeeSSH
 
@@ -832,5 +833,117 @@ struct AccessoryKeyLabelTests {
         #expect(TerminalSpecialKey.slash.rawValue == "/")
         #expect(TerminalSpecialKey.pipe.rawValue == "|")
         #expect(TerminalSpecialKey.backslash.rawValue == "\\")
+    }
+}
+
+// MARK: - App Appearance & Auto Terminal Theme Tests
+
+@Suite("App Appearance & Terminal Theme Resolution")
+@MainActor
+struct AppAppearanceTests {
+    @Test("AppAppearance maps to preferred and effective color schemes")
+    func appearanceColorSchemes() {
+        #expect(AppAppearance.system.label == "Auto")
+        #expect(AppAppearance.light.label == "Light")
+        #expect(AppAppearance.dark.label == "Dark")
+
+        #expect(AppAppearance.system.preferredColorScheme == nil)
+        #expect(AppAppearance.light.preferredColorScheme == .light)
+        #expect(AppAppearance.dark.preferredColorScheme == .dark)
+
+        #expect(AppAppearance.system.effectiveColorScheme(system: .light) == .light)
+        #expect(AppAppearance.system.effectiveColorScheme(system: .dark) == .dark)
+        #expect(AppAppearance.light.effectiveColorScheme(system: .dark) == .light)
+        #expect(AppAppearance.dark.effectiveColorScheme(system: .light) == .dark)
+    }
+
+    @Test("Legacy AppSettings JSON decodes appearance defaults safely")
+    func legacySettingsAppearanceDefaults() throws {
+        let darkLegacyJSON = """
+        {
+            "defaultThemeID": "dracula"
+        }
+        """
+        let darkDecoded = try JSONDecoder().decode(AppSettings.self, from: Data(darkLegacyJSON.utf8))
+        #expect(darkDecoded.appAppearance == .system)
+        #expect(darkDecoded.matchTerminalThemeToAppearance == false)
+        #expect(darkDecoded.lightThemeID == TerminalTheme.solarizedLight.id)
+        #expect(darkDecoded.darkThemeID == TerminalTheme.dracula.id)
+
+        let lightLegacyJSON = """
+        {
+            "defaultThemeID": "solarized-light"
+        }
+        """
+        let lightDecoded = try JSONDecoder().decode(AppSettings.self, from: Data(lightLegacyJSON.utf8))
+        #expect(lightDecoded.darkThemeID == TerminalTheme.solarizedDark.id)
+    }
+
+    @Test("Resolved terminal theme respects connection override, auto-match, and fixed default")
+    func resolvedThemePrecedence() {
+        var settings = AppSettings()
+        settings.defaultThemeID = TerminalTheme.monokai.id
+        settings.lightThemeID = TerminalTheme.solarizedLight.id
+        settings.darkThemeID = TerminalTheme.tokyoNight.id
+
+        // Fixed default when auto-match is off
+        settings.matchTerminalThemeToAppearance = false
+        #expect(settings.resolvedTheme(for: .light).id == TerminalTheme.monokai.id)
+        #expect(settings.resolvedTheme(for: .dark).id == TerminalTheme.monokai.id)
+
+        // Switches with color scheme when auto-match is on
+        settings.matchTerminalThemeToAppearance = true
+        #expect(settings.resolvedTheme(for: .light).id == TerminalTheme.solarizedLight.id)
+        #expect(settings.resolvedTheme(for: .dark).id == TerminalTheme.tokyoNight.id)
+
+        // Per-connection override always wins
+        #expect(
+            settings.resolvedTheme(for: .light, connectionThemeID: TerminalTheme.amberCRT.id).id
+                == TerminalTheme.amberCRT.id
+        )
+    }
+
+    @Test("Active sessions sync automatic themes unless overridden per connection or manually")
+    func sessionThemeSyncAndOverride() {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("CoffeeSSHTests-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let store = SSHStore(storageDirectory: tempDir, useKeychainForKnownHosts: false)
+        store.settings.matchTerminalThemeToAppearance = true
+        store.settings.lightThemeID = TerminalTheme.solarizedLight.id
+        store.settings.darkThemeID = TerminalTheme.tokyoNight.id
+
+        let autoConn = SSHConnection(name: "Auto", host: "demo", username: "demo", isLocalDemo: true)
+        let pinnedConn = SSHConnection(
+            name: "Pinned",
+            host: "demo",
+            username: "demo",
+            themeID: TerminalTheme.dracula.id,
+            isLocalDemo: true
+        )
+
+        let autoSession = TerminalSession(connection: autoConn, store: store, colorScheme: .dark)
+        let pinnedSession = TerminalSession(connection: pinnedConn, store: store, colorScheme: .dark)
+
+        #expect(autoSession.theme.id == TerminalTheme.tokyoNight.id)
+        #expect(pinnedSession.theme.id == TerminalTheme.dracula.id)
+
+        // Switching appearance updates automatic session, leaves connection-pinned session alone
+        autoSession.syncAutomaticTheme(for: .light)
+        pinnedSession.syncAutomaticTheme(for: .light)
+        #expect(autoSession.theme.id == TerminalTheme.solarizedLight.id)
+        #expect(pinnedSession.theme.id == TerminalTheme.dracula.id)
+
+        // Manual override in Terminal Options pauses automatic syncing
+        autoSession.updateTheme(.monokai)
+        #expect(autoSession.hasManualThemeOverride == true)
+        autoSession.syncAutomaticTheme(for: .dark)
+        #expect(autoSession.theme.id == TerminalTheme.monokai.id)
+
+        // Resetting restores automatic syncing
+        autoSession.resetThemeToAutomatic(for: .dark)
+        #expect(autoSession.hasManualThemeOverride == false)
+        #expect(autoSession.theme.id == TerminalTheme.tokyoNight.id)
     }
 }

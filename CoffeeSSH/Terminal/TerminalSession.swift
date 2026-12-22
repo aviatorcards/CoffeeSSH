@@ -140,6 +140,7 @@ final class TerminalSession: Identifiable {
 
     var state: TerminalSessionState = .connecting("Initializing...")
     var theme: TerminalTheme
+    private(set) var hasManualThemeOverride: Bool = false
     var fontSize: CGFloat
 
     // Sticky accessory-keyboard modifier states
@@ -176,11 +177,11 @@ final class TerminalSession: Identifiable {
         return "\(effectiveUsername)@\(connection.host)"
     }
 
-    init(connection: SSHConnection, store: SSHStore) {
+    init(connection: SSHConnection, store: SSHStore, colorScheme: ColorScheme = .dark) {
         self.connection = connection
         self.store = store
         self.effectiveUsername = store.effectiveUsername(for: connection)
-        self.theme = store.theme(for: connection)
+        self.theme = store.theme(for: connection, colorScheme: colorScheme)
         self.fontSize = CGFloat(store.settings.defaultFontSize)
         self.emulator = TerminalEmulator(columns: 80, rows: 24)
     }
@@ -578,9 +579,27 @@ final class TerminalSession: Identifiable {
         refreshRenderedLines()
     }
 
-    func updateTheme(_ newTheme: TerminalTheme) {
+    func updateTheme(_ newTheme: TerminalTheme, isManualOverride: Bool = true) {
+        if isManualOverride {
+            hasManualThemeOverride = true
+        }
+        guard theme != newTheme else { return }
         theme = newTheme
         refreshRenderedLines()
+    }
+
+    /// Updates the session theme to follow app settings when neither the connection nor the user overrode it.
+    func syncAutomaticTheme(for colorScheme: ColorScheme) {
+        guard connection.themeID == nil, !hasManualThemeOverride, let store else { return }
+        let resolved = store.theme(for: connection, colorScheme: colorScheme)
+        updateTheme(resolved, isManualOverride: false)
+    }
+
+    func resetThemeToAutomatic(for colorScheme: ColorScheme) {
+        hasManualThemeOverride = false
+        guard let store else { return }
+        let resolved = store.theme(for: connection, colorScheme: colorScheme)
+        updateTheme(resolved, isManualOverride: false)
     }
 
     func clearScreen() {

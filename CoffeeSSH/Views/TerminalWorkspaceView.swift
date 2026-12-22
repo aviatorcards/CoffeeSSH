@@ -85,6 +85,7 @@ struct TerminalWorkspaceView: View {
                         TerminalKeyCaptureView(
                             isFocused: $isKeyboardFocused,
                             acceptsInput: !isAppLocked,
+                            isDarkTheme: theme.isDark,
                             onText: { text in sendToTerminal(session) { session.sendTextInput(text) } },
                             onPaste: { handlePaste($0, to: session) },
                             onCopy: { copySelection(from: session) },
@@ -458,7 +459,7 @@ struct TerminalWorkspaceView: View {
     private func terminalCanvas(for session: TerminalSession) -> some View {
         let lineHeight = resolvedLineHeight(for: session)
         let charWidth = resolvedCharWidth(for: session)
-        GeometryReader { geo in
+        return GeometryReader { geo in
             ScrollViewReader { proxy in
                 ScrollView([.vertical], showsIndicators: true) {
                     LazyVStack(alignment: .leading, spacing: terminalLineSpacing) {
@@ -981,6 +982,7 @@ private struct PasswordPromptSheet: View {
 
 private struct SessionOptionsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var session: TerminalSession
     @Bindable var store: SSHStore
 
@@ -1007,6 +1009,12 @@ private struct SessionOptionsSheet: View {
                 }
 
                 Section("Color Theme") {
+                    if session.hasManualThemeOverride {
+                        Button("Reset to Default Theme") {
+                            session.resetThemeToAutomatic(for: colorScheme)
+                        }
+                    }
+
                     ForEach(TerminalTheme.allThemes) { theme in
                         Button {
                             session.updateTheme(theme)

@@ -3,6 +3,7 @@ import Foundation
 import NIOSSH
 import Observation
 import Security
+import SwiftUI
 
 /// Persistent data store for connections, identities, snippets, known hosts, and settings.
 /// Stores non-secret metadata as JSON in Application Support; secrets and trusted Known Hosts stay in Keychain.
@@ -315,8 +316,8 @@ final class SSHStore {
         return connection.username.isEmpty ? "root" : connection.username
     }
 
-    func theme(for connection: SSHConnection) -> TerminalTheme {
-        TerminalTheme.theme(for: connection.themeID ?? settings.defaultThemeID)
+    func theme(for connection: SSHConnection, colorScheme: ColorScheme = .dark) -> TerminalTheme {
+        settings.resolvedTheme(for: colorScheme, connectionThemeID: connection.themeID)
     }
 
     /// Parses Quick Connect input such as `pi@192.168.1.50:2222`, `admin@example.com`, or `localhost`.

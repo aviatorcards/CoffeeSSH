@@ -107,14 +107,10 @@ private struct GlassCapsuleEffect: ViewModifier {
     var interactive: Bool
 
     func body(content: Content) -> some View {
-        var glass = Glass.regular
-        if let tint {
-            glass = glass.tint(tint)
-        }
-        if interactive {
-            glass = glass.interactive()
-        }
-        content.glassEffect(glass, in: Capsule())
+        content.glassEffect(
+            Glass.regular.tint(tint).interactive(interactive),
+            in: Capsule()
+        )
     }
 }
 

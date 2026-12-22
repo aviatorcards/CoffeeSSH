@@ -253,7 +253,7 @@ final class TerminalSelectionUIView: UIView, UIGestureRecognizerDelegate, UIEdit
         return chrome.handleIsStart(at: gestureRecognizer.location(in: self)) != nil
     }
 
-    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+    override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
         let point = gestureRecognizer.location(in: self)
         if gestureRecognizer === handlePan {
             return chrome.handleIsStart(at: point) != nil

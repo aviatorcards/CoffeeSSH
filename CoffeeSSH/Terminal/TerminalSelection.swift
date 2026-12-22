@@ -44,7 +44,7 @@ enum TerminalDisplayWidth {
     }
 
     static func columns(for scalar: UnicodeScalar) -> Int {
-        if scalar.properties.canonicalCombiningClass != 0 { return 0 }
+        if scalar.properties.canonicalCombiningClass != .notReordered { return 0 }
         switch scalar.value {
         case 0x00AD, 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF:
             return 0

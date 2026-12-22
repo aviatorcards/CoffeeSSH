@@ -380,10 +380,44 @@ struct TerminalTheme: Identifiable, Hashable, Sendable {
     }
 }
 
+// MARK: - App Appearance
+
+enum AppAppearance: String, Codable, CaseIterable, Identifiable, Sendable {
+    case system
+    case light
+    case dark
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .system: "Auto"
+        case .light: "Light"
+        case .dark: "Dark"
+        }
+    }
+
+    var preferredColorScheme: ColorScheme? {
+        switch self {
+        case .system: nil
+        case .light: .light
+        case .dark: .dark
+        }
+    }
+
+    func effectiveColorScheme(system: ColorScheme) -> ColorScheme {
+        preferredColorScheme ?? system
+    }
+}
+
 // MARK: - App Settings Model
 
 struct AppSettings: Codable, Equatable, Sendable {
+    var appAppearance: AppAppearance = .system
+    var matchTerminalThemeToAppearance: Bool = false
     var defaultThemeID: String = TerminalTheme.solarizedDark.id
+    var lightThemeID: String = TerminalTheme.solarizedLight.id
+    var darkThemeID: String = TerminalTheme.solarizedDark.id
     var defaultFontSize: Double = 13.0
     var enableHaptics: Bool = true
     var keepScreenAwake: Bool = true
@@ -401,7 +435,14 @@ struct AppSettings: Codable, Equatable, Sendable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        appAppearance = try container.decodeIfPresent(AppAppearance.self, forKey: .appAppearance) ?? .system
+        matchTerminalThemeToAppearance = try container.decodeIfPresent(Bool.self, forKey: .matchTerminalThemeToAppearance) ?? false
         defaultThemeID = try container.decodeIfPresent(String.self, forKey: .defaultThemeID) ?? TerminalTheme.solarizedDark.id
+        lightThemeID = try container.decodeIfPresent(String.self, forKey: .lightThemeID) ?? TerminalTheme.solarizedLight.id
+        let fallbackDarkThemeID = TerminalTheme.theme(for: defaultThemeID).isDark
+            ? defaultThemeID
+            : TerminalTheme.solarizedDark.id
+        darkThemeID = try container.decodeIfPresent(String.self, forKey: .darkThemeID) ?? fallbackDarkThemeID
         defaultFontSize = try container.decodeIfPresent(Double.self, forKey: .defaultFontSize) ?? 13.0
         enableHaptics = try container.decodeIfPresent(Bool.self, forKey: .enableHaptics) ?? true
         keepScreenAwake = try container.decodeIfPresent(Bool.self, forKey: .keepScreenAwake) ?? true
@@ -412,5 +453,16 @@ struct AppSettings: Codable, Equatable, Sendable {
         hideScreenInAppSwitcher = try container.decodeIfPresent(Bool.self, forKey: .hideScreenInAppSwitcher) ?? true
         confirmMultilinePaste = try container.decodeIfPresent(Bool.self, forKey: .confirmMultilinePaste) ?? true
         didMigrateKnownHostsToKeychain = try container.decodeIfPresent(Bool.self, forKey: .didMigrateKnownHostsToKeychain) ?? false
+    }
+
+    func resolvedTheme(for colorScheme: ColorScheme, connectionThemeID: String? = nil) -> TerminalTheme {
+        if let connectionThemeID {
+            return TerminalTheme.theme(for: connectionThemeID)
+        }
+        if matchTerminalThemeToAppearance {
+            let themeID = colorScheme == .light ? lightThemeID : darkThemeID
+            return TerminalTheme.theme(for: themeID)
+        }
+        return TerminalTheme.theme(for: defaultThemeID)
     }
 }

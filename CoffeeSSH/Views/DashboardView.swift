@@ -32,6 +32,7 @@ struct DashboardView: View {
 // MARK: - 1. Connections Tab
 
 private struct ConnectionsTabView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var store: SSHStore
     @Bindable var sessionManager: SessionManager
 
@@ -164,7 +165,7 @@ private struct ConnectionsTabView: View {
                                 )
                                 .contentShape(Rectangle())
                                 .onTapGesture {
-                                    sessionManager.openSession(for: connection, store: store)
+                                    sessionManager.openSession(for: connection, store: store, colorScheme: colorScheme)
                                 }
                                 .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                                     Button("Delete", role: .destructive) {
@@ -177,7 +178,7 @@ private struct ConnectionsTabView: View {
                                 }
                                 .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                     Button {
-                                        sessionManager.openSession(for: connection, store: store)
+                                        sessionManager.openSession(for: connection, store: store, colorScheme: colorScheme)
                                     } label: {
                                         Label("Terminal", systemImage: "terminal")
                                     }
@@ -192,7 +193,7 @@ private struct ConnectionsTabView: View {
                                 }
                                 .contextMenu {
                                     Button {
-                                        sessionManager.openSession(for: connection, store: store)
+                                        sessionManager.openSession(for: connection, store: store, colorScheme: colorScheme)
                                     } label: {
                                         Label("Open Terminal", systemImage: "terminal")
                                     }
@@ -260,7 +261,7 @@ private struct ConnectionsTabView: View {
     private func launchQuickConnect() {
         guard let quickConn = store.makeQuickConnection(from: quickConnectInput) else { return }
         quickConnectInput = ""
-        sessionManager.openSession(for: quickConn, store: store)
+        sessionManager.openSession(for: quickConn, store: store, colorScheme: colorScheme)
     }
 }
 
@@ -531,15 +532,28 @@ private struct SnippetsTabView: View {
 // MARK: - 4. Settings Tab
 
 private struct SettingsTabView: View {
+    @Environment(\.colorScheme) private var colorScheme
     @Bindable var store: SSHStore
 
     private var selectedTheme: TerminalTheme {
-        TerminalTheme.theme(for: store.settings.defaultThemeID)
+        store.settings.resolvedTheme(for: colorScheme)
     }
 
     var body: some View {
         NavigationStack {
             Form {
+                Section("Appearance") {
+                    Picker("App Appearance", selection: Binding(
+                        get: { store.settings.appAppearance },
+                        set: { store.settings.appAppearance = $0; store.save() }
+                    )) {
+                        ForEach(AppAppearance.allCases) { appearance in
+                            Text(appearance.label).tag(appearance)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                }
+
                 // Live Terminal Theme Preview
                 Section("Terminal Preview") {
                     VStack(alignment: .leading, spacing: 4) {
@@ -563,12 +577,37 @@ private struct SettingsTabView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
                     .listRowInsets(EdgeInsets(top: 10, leading: 16, bottom: 10, trailing: 16))
 
-                    Picker("Default Theme", selection: Binding(
-                        get: { store.settings.defaultThemeID },
-                        set: { store.settings.defaultThemeID = $0; store.save() }
-                    )) {
-                        ForEach(TerminalTheme.allThemes) { theme in
-                            Text(theme.name).tag(theme.id)
+                    Toggle("Match App Appearance", isOn: Binding(
+                        get: { store.settings.matchTerminalThemeToAppearance },
+                        set: { store.settings.matchTerminalThemeToAppearance = $0; store.save() }
+                    ))
+
+                    if store.settings.matchTerminalThemeToAppearance {
+                        Picker("Light Theme", selection: Binding(
+                            get: { store.settings.lightThemeID },
+                            set: { store.settings.lightThemeID = $0; store.save() }
+                        )) {
+                            ForEach(TerminalTheme.allThemes) { theme in
+                                Text(theme.name).tag(theme.id)
+                            }
+                        }
+
+                        Picker("Dark Theme", selection: Binding(
+                            get: { store.settings.darkThemeID },
+                            set: { store.settings.darkThemeID = $0; store.save() }
+                        )) {
+                            ForEach(TerminalTheme.allThemes) { theme in
+                                Text(theme.name).tag(theme.id)
+                            }
+                        }
+                    } else {
+                        Picker("Default Theme", selection: Binding(
+                            get: { store.settings.defaultThemeID },
+                            set: { store.settings.defaultThemeID = $0; store.save() }
+                        )) {
+                            ForEach(TerminalTheme.allThemes) { theme in
+                                Text(theme.name).tag(theme.id)
+                            }
                         }
                     }
 

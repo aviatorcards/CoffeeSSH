@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import SwiftUI
 
 /// Manages multiple concurrent SSH/Demo terminal sessions.
 @MainActor
@@ -16,12 +17,18 @@ final class SessionManager {
         return sessions.first
     }
 
-    func openSession(for connection: SSHConnection, store: SSHStore) {
-        let session = TerminalSession(connection: connection, store: store)
+    func openSession(for connection: SSHConnection, store: SSHStore, colorScheme: ColorScheme = .dark) {
+        let session = TerminalSession(connection: connection, store: store, colorScheme: colorScheme)
         sessions.append(session)
         activeSessionID = session.id
         isPresentingTerminal = true
         session.start()
+    }
+
+    func syncThemes(for colorScheme: ColorScheme) {
+        for session in sessions {
+            session.syncAutomaticTheme(for: colorScheme)
+        }
     }
 
     func focusSession(_ session: TerminalSession) {
